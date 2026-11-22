@@ -346,11 +346,12 @@ async function updateSale(db: any, sale: any) {
   await db.prepare(`
     UPDATE sales SET
       subtotal = ?, discount = ?, total = ?, cost_of_goods = ?, gross_profit = ?,
-      amount_received = ?, change = ?, notes = ?, updated_at = ?
+      payment_method = ?, amount_received = ?, change = ?, notes = ?, updated_at = ?
     WHERE id = ?
   `).bind(
     sale.subtotal || 0, sale.discount || 0, sale.total || 0,
     sale.costOfGoods || 0, sale.grossProfit || 0,
+    sale.paymentMethod || 'CASH',
     sale.amountReceived || 0, sale.change || 0, sale.notes || null,
     new Date().toISOString(), sale.id
   ).run();
