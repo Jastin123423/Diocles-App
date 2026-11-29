@@ -16,11 +16,14 @@ import {
   ChevronDown,
   Loader2,
   TrendingUp,
+  Calendar,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SalesService } from '../../services/salesService';
 import { Product, PaymentMethod } from '../../types';
-import { formatCurrency } from '../../utils/formatters';
+import { formatCurrency, toEATYMD, getEATDateOffsetYMD } from '../../utils/formatters';
 import { ProductThumbnail } from '../common/ProductThumbnail';
 import { ProductImageViewerModal } from '../common/ProductImageViewerModal';
 
@@ -29,13 +32,12 @@ const PAGE_SIZE = 15;
 interface CartItem {
   product: Product;
   quantity: number | string;
-  unitPrice: number | string;   // allow blank string mid-edit
+  unitPrice: number | string;
   discount: number;
 }
 
 // ─────────────────────────────────────────────────────────────
-// Unit helpers — detect if a product is sold by decimal measure
-// (kg, g, liter, ml, meter) vs. discrete pieces.
+// Unit helpers — decimal (kg/g/l/ml/m) vs. discrete pieces
 // ─────────────────────────────────────────────────────────────
 const DECIMAL_UNIT_REGEX = /(kg|kilogram|g\b|gram|liter|litre|^l$|\bl\b|ml|milliliter|millilitre|meter|metre|^m$|\bm\b|oz|lb)/i;
 
@@ -44,13 +46,8 @@ const isDecimalUnit = (unit?: string): boolean => {
   return DECIMAL_UNIT_REGEX.test(unit.trim());
 };
 
-// Smallest allowed quantity for a given unit
 const minQtyForUnit = (unit?: string): number => (isDecimalUnit(unit) ? 0.01 : 1);
-
-// Step size for +/- buttons
 const stepSizeForUnit = (unit?: string): number => (isDecimalUnit(unit) ? 0.25 : 1);
-
-// Round to 3 decimals to avoid float noise like 0.30000000000000004
 const round3 = (n: number): number => Number(n.toFixed(3));
 
 export const NewSalePOS: React.FC = () => {
@@ -66,6 +63,58 @@ export const NewSalePOS: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [viewingProduct, setViewingProduct] = useState<Product | null>(null);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
+
+  // ─────────────────────────────────────────────────────────────
+  // Sale date (defaults to today in East Africa Time; allows past-date sales)
+  // ─────────────────────────────────────────────────────────────
+  const todayYMD = toEATYMD(new Date());
+  const yesterdayYMD = useMemo(() => getEATDateOffsetYMD(-1), [todayYMD]);
+  const [saleDate, setSaleDate] = useState<string>(() => toEATYMD(new Date()));
+  const [showDatePicker, setShowDatePicker] = useState(false);
+
+  const isBackdated = saleDate < todayYMD;
+  const isYesterday = saleDate === yesterdayYMD;
+
+  const formatSaleDateShort = (ymd: string) => {
+    if (ymd === todayYMD) return 'Today';
+    if (ymd === yesterdayYMD) return 'Yesterday';
+    const [y, m, d] = ymd.split('-').map(Number);
+    if (!y || !m || !d) return ymd;
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      timeZone: 'UTC',
+      month: 'short',
+      day: 'numeric',
+    });
+  };
+
+  const formatSaleDateFull = (ymd: string) => {
+    const [y, m, d] = ymd.split('-').map(Number);
+    if (!y || !m || !d) return ymd;
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      timeZone: 'UTC',
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  };
+
+  const handleSaleDateChange = (nextDate: string) => {
+    if (!nextDate) {
+      setSaleDate(todayYMD);
+      return;
+    }
+    if (nextDate > todayYMD) {
+      addToast({
+        type: 'warning',
+        title: 'Future Date Not Allowed',
+        description: 'You can only record sales for today or past dates.',
+      });
+      setSaleDate(todayYMD);
+      return;
+    }
+    setSaleDate(nextDate);
+  };
 
   // Pagination state
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -87,18 +136,14 @@ export const NewSalePOS: React.FC = () => {
   // ─────────────────────────────────────────────────────────────
   const salesCountMap = useMemo(() => {
     const map = new Map<string, number>();
-
     const sales = dbState.sales || [];
     for (const sale of sales) {
       if (sale.status !== 'COMPLETED') continue;
       if (targetShopId && sale.shopId !== targetShopId) continue;
-
       for (const item of sale.items || []) {
-        const current = map.get(item.productId) || 0;
-        map.set(item.productId, current + (item.quantity || 0));
+        map.set(item.productId, (map.get(item.productId) || 0) + (item.quantity || 0));
       }
     }
-
     return map;
   }, [dbState.sales, targetShopId]);
 
@@ -109,7 +154,7 @@ export const NewSalePOS: React.FC = () => {
   }, [dbState.categories, targetShopId]);
 
   // ─────────────────────────────────────────────────────────────
-  // FILTER + SORT
+  // FILTER + SORT (top sellers first)
   // ─────────────────────────────────────────────────────────────
   const filteredProducts = useMemo(() => {
     const filtered = products.filter(p => {
@@ -153,7 +198,7 @@ export const NewSalePOS: React.FC = () => {
   };
 
   // ─────────────────────────────────────────────────────────────
-  // Numeric coercion helpers — DECIMAL-AWARE
+  // Numeric coercion helpers
   // ─────────────────────────────────────────────────────────────
   const qtyNum = (q: number | string): number => {
     if (typeof q === 'number') return Number.isFinite(q) ? q : 0;
@@ -217,13 +262,10 @@ export const NewSalePOS: React.FC = () => {
           return prev;
         }
         return prev.map(item =>
-          item.product.id === product.id
-            ? { ...item, quantity: nextQty }
-            : item
+          item.product.id === product.id ? { ...item, quantity: nextQty } : item
         );
       }
 
-      // Seed new line with 0.25 for decimal units, 1 for pieces
       const initialQty = isDecimalUnit(product.unit) ? 0.25 : 1;
 
       return [
@@ -240,23 +282,21 @@ export const NewSalePOS: React.FC = () => {
 
   const updateUnitPrice = (productId: string, rawValue: string) => {
     if (rawValue === '') {
-      setCart(prev =>
-        prev.map(i => (i.product.id === productId ? { ...i, unitPrice: '' } : i))
-      );
+      setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, unitPrice: '' } : i)));
       return;
     }
 
-    const parsed = parseFloat(rawValue);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      setCart(prev =>
-        prev.map(i => (i.product.id === productId ? { ...i, unitPrice: rawValue } : i))
-      );
-      return;
+    // Sanitize: keep digits and at most one dot
+    let cleaned = rawValue.replace(/[^0-9.]/g, '');
+    const parts = cleaned.split('.');
+    if (parts.length > 2) {
+      cleaned = parts[0] + '.' + parts.slice(1).join('');
+    }
+    if (cleaned.length > 1 && cleaned[0] === '0' && cleaned[1] !== '.') {
+      cleaned = cleaned.replace(/^0+/, '') || '0';
     }
 
-    setCart(prev =>
-      prev.map(i => (i.product.id === productId ? { ...i, unitPrice: rawValue } : i))
-    );
+    setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, unitPrice: cleaned } : i)));
   };
 
   const handlePriceBlur = (productId: string) => {
@@ -279,33 +319,23 @@ export const NewSalePOS: React.FC = () => {
     const item = cart.find(i => i.product.id === productId);
     if (!item) return;
 
-    // Allow blank while editing
     if (rawValue === '') {
-      setCart(prev =>
-        prev.map(i => (i.product.id === productId ? { ...i, quantity: '' } : i))
-      );
+      setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, quantity: '' } : i)));
       return;
     }
 
-    // Allow partial decimal input like "1." or "0." — keep as string mid-edit
     if (rawValue === '.' || rawValue.endsWith('.')) {
       if (/^\d*\.?\d*$/.test(rawValue)) {
-        setCart(prev =>
-          prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i))
-        );
+        setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i)));
       }
       return;
     }
 
-    // Reject anything that isn't a valid positive number pattern
     if (!/^\d*\.?\d*$/.test(rawValue)) return;
 
     const parsed = parseFloat(rawValue);
     if (!Number.isFinite(parsed)) {
-      // Store raw string so user can continue typing
-      setCart(prev =>
-        prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i))
-      );
+      setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i)));
       return;
     }
 
@@ -313,10 +343,7 @@ export const NewSalePOS: React.FC = () => {
     let nextQty = parsed;
 
     if (nextQty < minQty) {
-      // Keep raw string if user is mid-typing (e.g. "0" before ".25")
-      setCart(prev =>
-        prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i))
-      );
+      setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i)));
       return;
     }
 
@@ -329,9 +356,7 @@ export const NewSalePOS: React.FC = () => {
       nextQty = item.product.currentStock;
     }
 
-    setCart(prev =>
-      prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i))
-    );
+    setCart(prev => prev.map(i => (i.product.id === productId ? { ...i, quantity: rawValue } : i)));
   };
 
   const handleQuantityBlur = (productId: string) => {
@@ -349,12 +374,10 @@ export const NewSalePOS: React.FC = () => {
   const stepQuantity = (productId: string, delta: number) => {
     const item = cart.find(i => i.product.id === productId);
     if (!item) return;
-
     const step = stepSizeForUnit(item.product.unit);
     const minQty = minQtyForUnit(item.product.unit);
     const current = qtyNum(item.quantity) || minQty;
     const next = Math.max(minQty, round3(current + delta * step));
-
     updateQuantity(productId, String(next));
   };
 
@@ -367,6 +390,7 @@ export const NewSalePOS: React.FC = () => {
     setOverallDiscount(0);
     setAmountReceived('');
     setSaleNotes('');
+    setSaleDate(todayYMD);
   };
 
   const handleBarcodeSubmit = (e: React.FormEvent) => {
@@ -397,7 +421,7 @@ export const NewSalePOS: React.FC = () => {
   };
 
   // ─────────────────────────────────────────────────────────────
-  // Complete Sale — DECIMAL-AWARE validation
+  // Complete Sale
   // ─────────────────────────────────────────────────────────────
   const handleCompleteSale = () => {
     if (!currentUser) return;
@@ -411,7 +435,6 @@ export const NewSalePOS: React.FC = () => {
       return;
     }
 
-    // Validate quantity against unit-specific minimum
     const invalid = cart.find(i => {
       const q = qtyNum(i.quantity);
       return q < minQtyForUnit(i.product.unit);
@@ -446,6 +469,15 @@ export const NewSalePOS: React.FC = () => {
       return;
     }
 
+    if (saleDate > todayYMD) {
+      addToast({
+        type: 'error',
+        title: 'Invalid Sale Date',
+        description: 'Cannot record a sale for a future date.',
+      });
+      return;
+    }
+
     setIsProcessing(true);
 
     const result = SalesService.createSale(
@@ -461,6 +493,7 @@ export const NewSalePOS: React.FC = () => {
         discount: overallDiscount,
         amountReceived: tender,
         notes: saleNotes,
+        saleDate,
       },
       currentUser
     );
@@ -470,8 +503,12 @@ export const NewSalePOS: React.FC = () => {
     if (result.success && result.sale) {
       addToast({
         type: 'success',
-        title: 'Sale Completed Successfully',
-        description: `Receipt #${result.sale.receiptNumber} generated. Inventory updated.`,
+        title: isBackdated
+          ? `Sale Recorded (${formatSaleDateShort(saleDate)})`
+          : 'Sale Completed Successfully',
+        description: isBackdated
+          ? `Receipt #${result.sale.receiptNumber} saved under ${formatSaleDateFull(saleDate)}. Inventory updated.`
+          : `Receipt #${result.sale.receiptNumber} generated. Inventory updated.`,
       });
       showReceipt(result.sale);
       clearCart();
@@ -484,14 +521,10 @@ export const NewSalePOS: React.FC = () => {
     }
   };
 
-  // Total number of items in cart (sum, formatted to 2 decimals if any decimal units)
   const cartItemCountLabel = useMemo(() => {
     const totalQty = cart.reduce((s, i) => s + qtyNum(i.quantity), 0);
     const hasDecimal = cart.some(i => isDecimalUnit(i.product.unit));
-    if (hasDecimal) {
-      return Number(totalQty.toFixed(2)).toString();
-    }
-    return totalQty.toString();
+    return hasDecimal ? Number(totalQty.toFixed(2)).toString() : totalQty.toString();
   }, [cart]);
 
   return (
@@ -513,6 +546,24 @@ export const NewSalePOS: React.FC = () => {
               />
             </div>
 
+            {/* Sale Date button */}
+            <button
+              id="pos-sale-date-btn"
+              type="button"
+              onClick={() => setShowDatePicker(prev => !prev)}
+              className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold transition shrink-0 ${
+                isBackdated
+                  ? 'bg-amber-500/20 border-amber-500/50 text-amber-300 hover:bg-amber-500/30'
+                  : showDatePicker
+                  ? 'bg-blue-600/20 border-blue-500/50 text-blue-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white hover:bg-slate-700'
+              }`}
+              title="Select sale date (today or past date)"
+            >
+              <Calendar className="w-4 h-4 shrink-0" />
+              <span className="whitespace-nowrap">{formatSaleDateShort(saleDate)}</span>
+            </button>
+
             <form onSubmit={handleBarcodeSubmit} className="relative w-48">
               <Barcode className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
               <input
@@ -526,6 +577,101 @@ export const NewSalePOS: React.FC = () => {
               />
             </form>
           </div>
+
+          {/* Calendar / Past Sale Date Picker Panel */}
+          {showDatePicker && (
+            <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+                  <Calendar className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Sale Date</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDatePicker(false)}
+                  className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800"
+                  title="Close"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaleDate(todayYMD);
+                    setShowDatePicker(false);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition ${
+                    saleDate === todayYMD
+                      ? 'bg-blue-600 border-blue-500 text-white'
+                      : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaleDate(yesterdayYMD);
+                    setShowDatePicker(false);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition ${
+                    isYesterday
+                      ? 'bg-amber-600 border-amber-500 text-white'
+                      : 'bg-slate-900 border-slate-800 text-amber-300 hover:bg-amber-500/15 hover:border-amber-500/40'
+                  }`}
+                >
+                  Yesterday
+                </button>
+                <div className="flex-1 min-w-[145px]">
+                  <input
+                    id="pos-sale-date-input"
+                    type="date"
+                    max={todayYMD}
+                    value={saleDate}
+                    onChange={e => handleSaleDateChange(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[10px] text-slate-500">
+                Pick yesterday or any past date to record a missed sale — it will appear under that date in Sales Transactions.
+              </p>
+            </div>
+          )}
+
+          {/* Backdated banner */}
+          {isBackdated && !showDatePicker && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-[11px] text-amber-200">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Calendar className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  Recording sales for{' '}
+                  <strong className="text-amber-100">{formatSaleDateFull(saleDate)}</strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowDatePicker(true)}
+                  className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold transition"
+                >
+                  Change
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaleDate(todayYMD)}
+                  className="px-2 py-0.5 rounded bg-slate-900/80 hover:bg-slate-800 text-slate-200 font-semibold flex items-center gap-1 transition"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Today</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Category Filter Chips */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
@@ -671,7 +817,6 @@ export const NewSalePOS: React.FC = () => {
                 })}
               </div>
 
-              {/* See More / See Less Footer */}
               {filteredProducts.length > PAGE_SIZE && (
                 <div className="mt-4 pt-4 border-t border-slate-800/60 flex items-center justify-between gap-3">
                   <div className="text-[11px] text-slate-500">
@@ -680,9 +825,7 @@ export const NewSalePOS: React.FC = () => {
                       {Math.min(visibleCount, filteredProducts.length)}
                     </span>{' '}
                     of{' '}
-                    <span className="text-slate-300 font-semibold">
-                      {filteredProducts.length}
-                    </span>{' '}
+                    <span className="text-slate-300 font-semibold">{filteredProducts.length}</span>{' '}
                     products
                   </div>
                   <div className="flex items-center gap-2">
@@ -708,9 +851,7 @@ export const NewSalePOS: React.FC = () => {
                         ) : (
                           <>
                             <ChevronDown className="w-3.5 h-3.5" />
-                            <span>
-                              See More ({Math.min(PAGE_SIZE, remaining)} of {remaining})
-                            </span>
+                            <span>See More ({Math.min(PAGE_SIZE, remaining)} of {remaining})</span>
                           </>
                         )}
                       </button>
@@ -803,7 +944,6 @@ export const NewSalePOS: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Price & Quantity Controls */}
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-900">
                     <div className="flex items-center gap-1.5">
                       <label className="text-[10px] text-slate-400">Price:</label>
@@ -878,7 +1018,8 @@ export const NewSalePOS: React.FC = () => {
           {/* Payment Method Selector */}
           <div>
             <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
-              Payment Method            </span>
+              Payment Method
+            </span>
             <div className="grid grid-cols-4 gap-1">
               {[
                 { id: 'CASH', label: 'Cash', icon: DollarSign },
@@ -919,7 +1060,7 @@ export const NewSalePOS: React.FC = () => {
               <input
                 id="tender-amount-input"
                 type="number"
-                step="0.01"
+                step="any"
                 min="0"
                 value={amountReceived}
                 onChange={e => setAmountReceived(e.target.value)}
@@ -957,7 +1098,47 @@ export const NewSalePOS: React.FC = () => {
             </div>
           </div>
 
-          {/* Complete Sale Button */}
+          {/* Sale Date Indicator in Checkout */}
+          <div
+            className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs ${
+              isBackdated
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                : 'bg-slate-900 border-slate-800 text-slate-300'
+            }`}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Calendar className={`w-3.5 h-3.5 shrink-0 ${isBackdated ? 'text-amber-400' : 'text-slate-400'}`} />
+              <span className="text-[11px] font-semibold truncate">
+                {isBackdated ? `Past Date: ${formatSaleDateFull(saleDate)}` : 'Sale Date: Today'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <input
+                type="date"
+                max={todayYMD}
+                value={saleDate}
+                onChange={e => handleSaleDateChange(e.target.value)}
+                aria-label="Checkout sale date"
+                className={`bg-slate-950 border rounded px-2 py-1 text-[11px] font-mono text-white focus:outline-none focus:ring-1 ${
+                  isBackdated
+                    ? 'border-amber-500/50 focus:ring-amber-400'
+                    : 'border-slate-700 focus:ring-blue-500'
+                }`}
+              />
+              {isBackdated && (
+                <button
+                  type="button"
+                  onClick={() => setSaleDate(todayYMD)}
+                  className="p-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 transition"
+                  title="Reset to Today"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Complete / Record Sale Button */}
           <button
             id="complete-sale-btn"
             onClick={handleCompleteSale}
@@ -966,7 +1147,11 @@ export const NewSalePOS: React.FC = () => {
             style={{ backgroundColor: sellerColor.primary }}
           >
             <CheckCircle className="w-5 h-5" />
-            <span>Complete Sale ({formatCurrency(totalAmount, settings.currencySymbol)})</span>
+            <span>
+              {isBackdated
+                ? `Record Sale (${formatSaleDateShort(saleDate)}) • ${formatCurrency(totalAmount, settings.currencySymbol)}`
+                : `Complete Sale (${formatCurrency(totalAmount, settings.currencySymbol)})`}
+            </span>
           </button>
         </div>
       </div>
