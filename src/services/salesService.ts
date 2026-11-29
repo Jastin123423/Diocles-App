@@ -1,7 +1,13 @@
 import { db } from '../db/storage';
 import { Sale, SaleItem, PaymentMethod, User, SaleEditRequest } from '../types';
 import { generateUUID } from '../utils/crypto';
-import { generateReceiptNumber } from '../utils/formatters';
+import {
+  generateReceiptNumber,
+  toLocalYMD,
+  parseLocalStartOfDay,
+  parseLocalEndOfDay,
+  buildEATDateWithCurrentTime,
+} from '../utils/formatters';
 import { NotificationService } from './notificationService';
 
 export interface CartItemInput {
@@ -14,6 +20,7 @@ export interface CartItemInput {
 export class SalesService {
   /**
    * Complete a new sale transaction for a specific shop.
+   * Supports recording backdated sales via `saleDate` (YYYY-MM-DD).
    */
   public static createSale(
     params: {
@@ -23,12 +30,43 @@ export class SalesService {
       discount?: number;
       amountReceived: number;
       notes?: string;
+      saleDate?: string; // Optional YYYY-MM-DD (today or a past date)
     },
     currentUser: User
   ): { success: boolean; sale?: Sale; error?: string } {
     if (!params.shopId) {
       return { success: false, error: 'Shop identification is required to process sale.' };
     }
+
+    // ─────────────────────────────────────────────────────────────
+    // Resolve sale date/timestamp (supports recording past-date sales)
+    // ─────────────────────────────────────────────────────────────
+    const now = new Date();
+    const todayYMD = toLocalYMD(now);
+    let saleDateObj = now;
+    let isBackdated = false;
+
+    if (params.saleDate && params.saleDate.trim()) {
+      const trimmedDate = params.saleDate.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+        return { success: false, error: 'Invalid sale date format. Expected YYYY-MM-DD.' };
+      }
+      if (trimmedDate > todayYMD) {
+        return {
+          success: false,
+          error: 'Future sale dates are not allowed. Please select today or a past date.',
+        };
+      }
+      if (trimmedDate < todayYMD) {
+        const candidate = buildEATDateWithCurrentTime(trimmedDate, now);
+        if (isNaN(candidate.getTime())) {
+          return { success: false, error: 'Invalid calendar date selected.' };
+        }
+        saleDateObj = candidate;
+        isBackdated = true;
+      }
+    }
+    const saleTimestamp = saleDateObj.toISOString();
 
     const shop = db.getShops().find(s => s.id === params.shopId);
     if (!shop) {
@@ -71,7 +109,6 @@ export class SalesService {
       subtotal += itemTotal;
       totalCostOfGoods += itemInput.quantity * product.purchasePrice;
 
-      // 🔒 Snapshot the reference price at the exact moment of sale
       const referencePrice =
         product.proposedSellingPrice && product.proposedSellingPrice > 0
           ? product.proposedSellingPrice
@@ -114,7 +151,8 @@ export class SalesService {
     const grossProfit = Number((finalTotal - totalCostOfGoods).toFixed(2));
 
     const saleId = generateUUID();
-    const receiptNumber = generateReceiptNumber();
+    // Receipt number now uses the backdated date if applicable
+    const receiptNumber = generateReceiptNumber(saleDateObj);
 
     saleItems.forEach(item => {
       item.saleId = saleId;
@@ -138,7 +176,7 @@ export class SalesService {
       change: Number(change.toFixed(2)),
       status: 'COMPLETED',
       notes: params.notes?.trim(),
-      createdAt: new Date().toISOString(),
+      createdAt: saleTimestamp, // ← backdated timestamp
       items: saleItems,
     };
 
@@ -167,11 +205,13 @@ export class SalesService {
         changeQty: -item.quantity,
         newQty: prod.currentStock - item.quantity,
         type: 'SALE' as const,
-        reason: `Sale ${receiptNumber} (${currentUser.name}) [${shop.name}]`,
+        reason: `Sale ${receiptNumber} (${currentUser.name}) [${shop.name}]${
+          isBackdated ? ` [Backdated: ${params.saleDate}]` : ''
+        }`,
         referenceId: saleId,
         userId: currentUser.id,
         userName: currentUser.name,
-        createdAt: new Date().toISOString(),
+        createdAt: saleTimestamp,
       };
     });
     db.saveMovements([...newMovements, ...db.getMovements()]);
@@ -193,7 +233,9 @@ export class SalesService {
       userId: currentUser.id,
       userName: currentUser.name,
       action: 'CREATE_SALE',
-      details: `Completed sale ${receiptNumber} in [${shop.name}] for ${settings.currencySymbol}${finalTotal.toFixed(2)} (${params.paymentMethod})`,
+      details: `Completed sale ${receiptNumber} in [${shop.name}] for ${settings.currencySymbol}${finalTotal.toFixed(2)} (${params.paymentMethod})${
+        isBackdated ? ` [Backdated to ${params.saleDate}]` : ''
+      }`,
       entityType: 'SALE',
       entityId: saleId,
       timestamp: new Date().toISOString(),
@@ -341,7 +383,6 @@ export class SalesService {
       newSubtotal += itemTotal;
       newCostOfGoods += itemInput.quantity * product.purchasePrice;
 
-      // 🔒 Snapshot the reference price at the moment of the edit
       const referencePrice =
         product.proposedSellingPrice && product.proposedSellingPrice > 0
           ? product.proposedSellingPrice
@@ -520,7 +561,6 @@ export class SalesService {
 
   /**
    * Approve or reject a sale edit request (admin only)
-   * FIX: Update request status FIRST, then apply sale edit
    */
   public static reviewSaleEdit(
     requestId: string,
@@ -543,12 +583,11 @@ export class SalesService {
       return { success: false, error: 'Request already reviewed.' };
     }
 
-    // FIX: Update request status FIRST
     const updatedRequests = requests.map(r =>
       r.id === requestId
         ? {
             ...r,
-            status: action === 'APPROVE' ? 'APPROVED' as const : 'REJECTED' as const,
+            status: action === 'APPROVE' ? ('APPROVED' as const) : ('REJECTED' as const),
             reviewedByUserId: currentUser.id,
             reviewedByName: currentUser.name,
             reviewNote,
@@ -558,7 +597,6 @@ export class SalesService {
     );
     db.saveSaleEditRequests?.(updatedRequests);
 
-    // FIX: Enqueue REVIEW_SALE_EDIT_REQUEST FIRST
     const updatedRequest = updatedRequests.find(r => r.id === requestId);
     db.enqueueSync({
       id: generateUUID(),
@@ -573,7 +611,6 @@ export class SalesService {
       createdAt: new Date().toISOString(),
     });
 
-    // THEN apply the sale edit if approved
     if (action === 'APPROVE') {
       const sales = db.getSales();
       const sale = sales.find(s => s.id === request.saleId);
@@ -627,7 +664,6 @@ export class SalesService {
   ): Sale[] {
     let sales = db.getSales();
 
-    // FIX: Ensure sales is always an array
     if (!Array.isArray(sales)) {
       console.warn('getSales: db.getSales() returned non-array');
       return [];
@@ -662,17 +698,20 @@ export class SalesService {
       );
     }
 
+    // EAT-aware date filtering (replaces browser-local midnight boundaries)
     if (options.startDate) {
-      const start = new Date(options.startDate).getTime();
+      const start = parseLocalStartOfDay(options.startDate);
       sales = sales.filter(s => new Date(s.createdAt).getTime() >= start);
     }
 
     if (options.endDate) {
-      const end = new Date(options.endDate).getTime() + 86400000;
+      const end = parseLocalEndOfDay(options.endDate);
       sales = sales.filter(s => new Date(s.createdAt).getTime() <= end);
     }
 
-    return sales;
+    return [...sales].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
   }
 
   public static getSaleByReceipt(receiptNumber: string, currentUser: User): Sale | undefined {
