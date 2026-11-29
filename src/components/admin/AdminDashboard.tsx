@@ -15,7 +15,13 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ReportService } from '../../services/reportService';
-import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import {
+  formatCurrency,
+  formatDateTime,
+  toEATYMD,
+  getEATDateOffsetYMD,
+  getEATMonthStartYMD,
+} from '../../utils/formatters';
 
 export const AdminDashboard: React.FC = () => {
   const { currentUser, dbState, setActiveTab, showReceipt, selectedShopId, currentShop } = useApp();
@@ -25,20 +31,17 @@ export const AdminDashboard: React.FC = () => {
 
   const settings = dbState.settings;
 
-  // Compute date range based on filter
+  // Compute date range based on filter (East Africa Time, UTC+3)
   const dateRange = useMemo(() => {
-    const now = new Date();
+    const todayStr = toEATYMD();
     if (timeFilter === 'today') {
-      const todayStr = now.toISOString().slice(0, 10);
       return { from: todayStr, to: todayStr };
     }
     if (timeFilter === 'week') {
-      const past = new Date(now.getTime() - 7 * 86400000);
-      return { from: past.toISOString().slice(0, 10), to: now.toISOString().slice(0, 10) };
+      return { from: getEATDateOffsetYMD(-6), to: todayStr };
     }
     if (timeFilter === 'month') {
-      const past = new Date(now.getFullYear(), now.getMonth(), 1);
-      return { from: past.toISOString().slice(0, 10), to: now.toISOString().slice(0, 10) };
+      return { from: getEATMonthStartYMD(), to: todayStr };
     }
     return {};
   }, [timeFilter]);
