@@ -17,28 +17,16 @@ import {
   Check,
   Clock,
   RefreshCw,
-  DollarSign,
-  Smartphone,
-  CreditCard,
-  Landmark,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SalesService, CartItemInput } from '../../services/salesService';
 import { CloudflareApi } from '../../services/cloudflareApi';
 import { SyncService } from '../../services/syncService';
-import { downloadSalesReportPdf } from '../../services/pdfService';
-import { saveDocumentFile } from '../../services/documentStorageService';
 import { db } from '../../db/storage';
-import { Sale, SaleEditRequest, PaymentMethod } from '../../types';
-import {
-  formatCurrency,
-  formatDateTime,
-  toEATYMD,
-  getEATDateOffsetYMD,
-  getEATMonthStartYMD,
-} from '../../utils/formatters';
+import { Sale, SaleEditRequest } from '../../types';
+import { formatCurrency, formatDateTime } from '../../utils/formatters';
 
-type DatePreset = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'MONTH' | 'CUSTOM';
+type DatePreset = 'TODAY' | 'WEEK' | 'MONTH' | 'CUSTOM';
 
 export const AdminSales: React.FC = () => {
   const { currentUser, showReceipt, dbState, addToast } = useApp();
@@ -61,34 +49,39 @@ export const AdminSales: React.FC = () => {
   // Edit Sale Dialog
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [editItems, setEditItems] = useState<CartItemInput[]>([]);
-  const [editPaymentMethod, setEditPaymentMethod] = useState<PaymentMethod>('CASH');
   const [editReason, setEditReason] = useState('');
   const [isEditing, setIsEditing] = useState(false);
 
   // Show pending edit requests
   const [showEditRequests, setShowEditRequests] = useState(false);
 
-  // ---------- Date helpers (East Africa Time, UTC+3) ----------
+  // ---------- Date helpers ----------
+  const toYMD = (d: Date): string => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
   const computePresetRange = (
     preset: DatePreset
   ): { start: string; end: string } | null => {
-    const todayStr = toEATYMD();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
 
     if (preset === 'TODAY') {
-      return { start: todayStr, end: todayStr };
-    }
-
-    if (preset === 'YESTERDAY') {
-      const yesterdayStr = getEATDateOffsetYMD(-1);
-      return { start: yesterdayStr, end: yesterdayStr };
+      return { start: toYMD(today), end: toYMD(today) };
     }
 
     if (preset === 'WEEK') {
-      return { start: getEATDateOffsetYMD(-6), end: todayStr };
+      const start = new Date(today);
+      start.setDate(start.getDate() - 6); // last 7 days rolling
+      return { start: toYMD(start), end: toYMD(today) };
     }
 
     if (preset === 'MONTH') {
-      return { start: getEATMonthStartYMD(), end: todayStr };
+      const start = new Date(today.getFullYear(), today.getMonth(), 1);
+      return { start: toYMD(start), end: toYMD(today) };
     }
 
     return null; // CUSTOM
@@ -237,7 +230,6 @@ export const AdminSales: React.FC = () => {
         discount: item.discount || 0,
       }))
     );
-    setEditPaymentMethod(sale.paymentMethod || 'CASH');
     setEditReason('');
   };
 
@@ -249,8 +241,7 @@ export const AdminSales: React.FC = () => {
       editingSale.id,
       editItems,
       editReason || 'Admin correction',
-      currentUser,
-      editPaymentMethod
+      currentUser
     );
     setIsEditing(false);
 
@@ -298,37 +289,134 @@ export const AdminSales: React.FC = () => {
     }
   };
 
-  // Feature: PDF download (replaces old window.print)
-  const handleDownloadPdf = async () => {
+  const handlePrint = () => {
     setIsPrinting(true);
-    try {
-      const result = await downloadSalesReportPdf({
-        sales,
-        shopName: selectedShopName,
-        startDate,
-        endDate,
-        totalVolume,
-        totalProfit,
-        settings,
-      });
-      addToast({
-        type: result.success ? 'success' : 'error',
-        title: result.success ? 'Sales PDF Downloaded' : 'PDF Download Failed',
-        description: result.success
-          ? result.openError
-            ? `Saved to ${result.path}. (${result.openError})`
-            : `Saved to ${result.path} and opened.`
-          : result.error || 'Could not generate sales PDF.',
-      });
-    } finally {
+
+    const printWindow = window.open('', '_blank', 'width=1200,height=800');
+    if (!printWindow) {
+      addToast({ type: 'error', title: 'Popup Blocked', description: 'Please allow popups to print.' });
       setIsPrinting(false);
+      return;
     }
+
+    const printContent = `
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Sales Report - ${selectedShopName}</title>
+        <style>
+          * { margin: 0; padding: 0; box-sizing: border-box; }
+          body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 20px; background: #fff; color: #1e293b; }
+          .header { text-align: center; margin-bottom: 20px; border-bottom: 3px double #3b82f6; padding-bottom: 15px; }
+          .header h1 { font-size: 24px; color: #1e40af; font-weight: bold; }
+          .header .company { font-size: 16px; color: #475569; margin-top: 5px; }
+          .header .meta { font-size: 12px; color: #64748b; margin-top: 8px; }
+          .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; margin-bottom: 20px; }
+          .summary-card { padding: 15px; border-radius: 8px; text-align: center; }
+          .summary-card.total { background: #eff6ff; border: 2px solid #3b82f6; }
+          .summary-card.profit { background: #f0fdf4; border: 2px solid #22c55e; }
+          .summary-card.count { background: #fef3c7; border: 2px solid #f59e0b; }
+          .summary-card .label { font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 600; }
+          .summary-card .value { font-size: 22px; font-weight: bold; margin-top: 5px; }
+          .summary-card.total .value { color: #1e40af; }
+          .summary-card.profit .value { color: #16a34a; }
+          .summary-card.count .value { color: #d97706; }
+          table { width: 100%; border-collapse: collapse; font-size: 12px; }
+          thead { background: #1e293b; color: #fff; }
+          th { padding: 10px 8px; text-align: left; font-weight: 600; }
+          td { padding: 8px; border-bottom: 1px solid #e2e8f0; }
+          tr:nth-child(even) { background: #f8fafc; }
+          tr:hover { background: #e0f2fe; }
+          .status-completed { color: #16a34a; font-weight: bold; }
+          .status-voided { color: #dc2626; font-weight: bold; }
+          .amount { text-align: right; font-family: 'Courier New', monospace; font-weight: bold; }
+          .items-list { max-width: 250px; }
+          .item-tag { display: inline-block; background: #e0e7ff; color: #4338ca; padding: 2px 6px; border-radius: 4px; margin: 2px; font-size: 11px; }
+          .footer { text-align: center; margin-top: 20px; font-size: 11px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 10px; }
+          .shop-badge { display: inline-block; background: #dbeafe; color: #1e40af; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; margin-bottom: 10px; }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <h1>${settings.businessName}</h1>
+          <div class="company">${settings.tagline || ''}</div>
+          <div class="meta">
+            <strong>Sales History Report</strong><br>
+            Shop: ${selectedShopName} | Period: ${startDate || 'Beginning'} to ${endDate || 'Present'}<br>
+            Generated: ${new Date().toLocaleString()}
+          </div>
+          <div class="shop-badge">🏪 ${selectedShopName}</div>
+        </div>
+
+        <div class="summary">
+          <div class="summary-card total">
+            <div class="label">Total Revenue</div>
+            <div class="value">${settings.currencySymbol} ${totalVolume.toLocaleString()}</div>
+          </div>
+          <div class="summary-card profit">
+            <div class="label">Gross Profit</div>
+            <div class="value">${settings.currencySymbol} ${totalProfit.toLocaleString()}</div>
+          </div>
+          <div class="summary-card count">
+            <div class="label">Transactions</div>
+            <div class="value">${sales.length}</div>
+          </div>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Receipt #</th>
+              <th>Date & Time</th>
+              <th>Shop</th>
+              <th>Seller</th>
+              <th>Products Sold</th>
+              <th>Payment</th>
+              <th>Status</th>
+              <th class="amount">Total</th>
+              <th class="amount">Profit</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${sales.map(sale => `
+              <tr>
+                <td><strong>${sale.receiptNumber}</strong></td>
+                <td>${formatDateTime(sale.createdAt)}</td>
+                <td>${sale.shopName || 'N/A'}</td>
+                <td>${sale.sellerName}</td>
+                <td class="items-list">
+                  ${(sale.items || []).map(item =>
+                    `<span class="item-tag">${item.quantity}x ${item.productName}</span>`
+                  ).join('')}
+                </td>
+                <td>${sale.paymentMethod}</td>
+                <td class="${sale.status === 'COMPLETED' ? 'status-completed' : 'status-voided'}">${sale.status}</td>
+                <td class="amount">${settings.currencySymbol} ${sale.total.toLocaleString()}</td>
+                <td class="amount">${sale.status === 'COMPLETED' ? `${settings.currencySymbol} ${sale.grossProfit.toLocaleString()}` : `${settings.currencySymbol} 0`}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+
+        <div class="footer">
+          ${settings.businessName} - ${settings.address || ''} | Phone: ${settings.phone || 'N/A'}<br>
+          ${settings.receiptFooterNote || 'Thank you for your business!'}
+        </div>
+
+        <script>window.onload = function() { window.print(); }</script>
+      </body>
+      </html>
+    `;
+
+    printWindow.document.write(printContent);
+    printWindow.document.close();
+
+    setTimeout(() => setIsPrinting(false), 2000);
   };
 
-  // Feature: CSV export via saveDocumentFile (replaces blob download)
-  const handleExportCSV = async () => {
+  const handleExportCSV = () => {
     let csv = `Sales Report - ${selectedShopName}\n`;
-    csv += `Generated: ${formatDateTime(new Date().toISOString())} EAT\n\n`;
+    csv += `Generated: ${new Date().toLocaleString()}\n\n`;
     csv += `Receipt #,Date,Shop,Seller,Products,Payment,Status,Total,Profit\n`;
 
     sales.forEach(sale => {
@@ -336,17 +424,13 @@ export const AdminSales: React.FC = () => {
       csv += `"${sale.receiptNumber}","${formatDateTime(sale.createdAt)}","${sale.shopName || ''}","${sale.sellerName}","${products}","${sale.paymentMethod}","${sale.status}",${sale.total},${sale.status === 'COMPLETED' ? sale.grossProfit : 0}\n`;
     });
 
-    const fileName = `sales_report_${selectedShopName
-      .toLowerCase()
-      .replace(/\s+/g, '_')}_${toEATYMD()}.csv`;
-    const result = await saveDocumentFile(csv, fileName, 'text/csv;charset=utf-8', true);
-    addToast({
-      type: result.success ? 'success' : 'error',
-      title: result.success ? 'CSV Saved' : 'Export Failed',
-      description: result.success
-        ? `Saved to ${result.path}`
-        : result.error || 'Could not save CSV report.',
-    });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `sales_report_${selectedShopName.toLowerCase().replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   const hasActiveFilters =
@@ -358,19 +442,13 @@ export const AdminSales: React.FC = () => {
     datePreset !== 'TODAY' ||
     (datePreset === 'CUSTOM' && (startDate || endDate));
 
-  // Colored presets config — YESTERDAY added
+  // Colored presets config
   const presets: { id: DatePreset; label: string; activeClass: string; idleClass: string }[] = [
     {
       id: 'TODAY',
       label: 'Today',
       activeClass: 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30',
       idleClass: 'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20',
-    },
-    {
-      id: 'YESTERDAY',
-      label: 'Yesterday',
-      activeClass: 'bg-cyan-600 border-cyan-500 text-white shadow-md shadow-cyan-500/30',
-      idleClass: 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20',
     },
     {
       id: 'WEEK',
@@ -424,12 +502,12 @@ export const AdminSales: React.FC = () => {
 
           <div className="flex gap-2">
             <button
-              onClick={handleDownloadPdf}
+              onClick={handlePrint}
               disabled={isPrinting}
               className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow transition disabled:opacity-50"
             >
               <Printer className="w-4 h-4" />
-              <span>{isPrinting ? 'Saving PDF...' : 'Download PDF'}</span>
+              <span>Print Report</span>
             </button>
             <button
               onClick={handleExportCSV}
@@ -448,7 +526,7 @@ export const AdminSales: React.FC = () => {
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-bold text-amber-300 flex items-center gap-2">
               <Clock className="w-4 h-4" />
-              Pending Edit Requests ({pendingRequests.length})
+              Maombi ya Marekebisho Yanayosubiri ({pendingRequests.length})
             </h3>
             <div className="flex items-center gap-2">
               <button
@@ -463,7 +541,7 @@ export const AdminSales: React.FC = () => {
                 onClick={() => setShowEditRequests(!showEditRequests)}
                 className="text-xs text-slate-400 hover:text-white transition"
               >
-                {showEditRequests ? 'Hide' : 'Show'}
+                {showEditRequests ? 'Ficha' : 'Onyesha'}
               </button>
             </div>
           </div>
@@ -473,29 +551,20 @@ export const AdminSales: React.FC = () => {
               <div className="flex justify-between items-start">
                 <div className="flex-1">
                   <div className="flex items-center gap-2 mb-1">
-                    <span className="font-semibold text-white text-xs">From: {request.requestedByName}</span>
+                    <span className="font-semibold text-white text-xs">Ombi kutoka: {request.requestedByName}</span>
                     <span className="text-[10px] text-slate-500">{formatDateTime(request.createdAt)}</span>
                   </div>
                   <p className="text-xs text-slate-400 mb-1">
-                    <strong>Reason:</strong> {request.reason}
+                    <strong>Sababu:</strong> {request.reason}
                   </p>
                   <div className="text-[10px] text-slate-500">
-                    <strong>Original Total:</strong> {formatCurrency(request.originalValues.total, settings.currencySymbol)} →{' '}
-                    <strong>New Total:</strong> {formatCurrency(request.newValues.total, settings.currencySymbol)}
+                    <strong>Jumla ya Awali:</strong> {formatCurrency(request.originalValues.total, settings.currencySymbol)} →{' '}
+                    <strong>Jumla Mpya:</strong> {formatCurrency(request.newValues.total, settings.currencySymbol)}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-1">
-                    <strong>Items Changed:</strong>{' '}
-                    {request.originalValues.items.length} → {request.newValues.items.length} items
+                    <strong>Vitu Vilivyobadilishwa:</strong>{' '}
+                    {request.originalValues.items.length} → {request.newValues.items.length} vitu
                   </div>
-                  {request.originalValues.paymentMethod &&
-                    request.newValues.paymentMethod &&
-                    request.originalValues.paymentMethod !== request.newValues.paymentMethod && (
-                      <div className="text-[10px] text-amber-300 font-medium mt-1">
-                        <strong>Payment Method:</strong>{' '}
-                        {request.originalValues.paymentMethod.replace('_', ' ')} →{' '}
-                        {request.newValues.paymentMethod.replace('_', ' ')}
-                      </div>
-                    )}
                 </div>
                 {isAdmin && (
                   <div className="flex gap-2 ml-4">
@@ -504,14 +573,14 @@ export const AdminSales: React.FC = () => {
                       className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition"
                     >
                       <Check className="w-3 h-3 inline mr-1" />
-                      Approve
+                      Kubali
                     </button>
                     <button
                       onClick={() => handleReviewRequest(request, 'REJECT')}
                       className="px-3 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition"
                     >
                       <X className="w-3 h-3 inline mr-1" />
-                      Reject
+                      Kataa
                     </button>
                   </div>
                 )}
@@ -521,7 +590,7 @@ export const AdminSales: React.FC = () => {
 
           {showEditRequests && pendingRequests.length === 0 && (
             <div className="p-4 text-center text-slate-500 text-xs">
-              No pending edit requests.
+              Hakuna maombi ya marekebisho yanayosubiri.
             </div>
           )}
         </div>
@@ -536,7 +605,7 @@ export const AdminSales: React.FC = () => {
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Search receipt, seller, or product..."
+              placeholder="Tafuta risiti, muuzaji, au bidhaa..."
               className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
             />
           </div>
@@ -546,7 +615,7 @@ export const AdminSales: React.FC = () => {
             onChange={e => setShopFilter(e.target.value)}
             className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
           >
-            <option value="ALL">🏪 All Shops</option>
+            <option value="ALL">🏪 Maduka Yote</option>
             {shops.map(s => (
               <option key={s.id} value={s.id}>🏪 {s.name}</option>
             ))}
@@ -557,7 +626,7 @@ export const AdminSales: React.FC = () => {
             onChange={e => setSellerFilter(e.target.value)}
             className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
           >
-            <option value="ALL">All Sellers</option>
+            <option value="ALL">Wauzaji Wote</option>
             {sellers.map(s => (
               <option key={s.id} value={s.id}>{s.name} (@{s.username})</option>
             ))}
@@ -568,7 +637,7 @@ export const AdminSales: React.FC = () => {
             onChange={e => setPaymentFilter(e.target.value)}
             className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
           >
-            <option value="ALL">All Payment Methods</option>
+            <option value="ALL">Njia Zote za Malipo</option>
             <option value="CASH">Cash</option>
             <option value="CARD">Card</option>
             <option value="MOBILE_MONEY">Mobile Money</option>
@@ -581,9 +650,9 @@ export const AdminSales: React.FC = () => {
             onChange={e => setStatusFilter(e.target.value)}
             className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
           >
-            <option value="ALL">All Statuses</option>
-            <option value="COMPLETED">Completed</option>
-            <option value="VOIDED">Voided</option>
+            <option value="ALL">Hali Zote</option>
+            <option value="COMPLETED">Imekamilika</option>
+            <option value="VOIDED">Imefutwa</option>
           </select>
         </div>
 
@@ -597,6 +666,7 @@ export const AdminSales: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Colored Preset Pills */}
             <div className="flex items-center gap-1.5">
               {presets.map(p => {
                 const isActive = datePreset === p.id;
@@ -615,6 +685,7 @@ export const AdminSales: React.FC = () => {
               })}
             </div>
 
+            {/* Custom date inputs — inline on PC, only when Custom selected */}
             {datePreset === 'CUSTOM' && (
               <div className="flex items-center gap-2 pl-3 border-l border-slate-800 animate-in fade-in duration-150">
                 <label className="text-[10px] text-slate-500 uppercase tracking-wider">From</label>
@@ -646,10 +717,11 @@ export const AdminSales: React.FC = () => {
                 setStatusFilter('ALL');
                 setShopFilter('ALL');
                 setDatePreset('TODAY');
+                // startDate / endDate auto-updated by useEffect
               }}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition"
             >
-              Reset Filters
+              Futa Vichujio
             </button>
           </div>
         )}
@@ -661,16 +733,16 @@ export const AdminSales: React.FC = () => {
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
-                <th className="py-3 px-4 font-semibold">Receipt #</th>
-                <th className="py-3 px-4 font-semibold">Date & Time</th>
-                <th className="py-3 px-4 font-semibold">Shop</th>
-                <th className="py-3 px-4 font-semibold">Seller</th>
-                <th className="py-3 px-4 font-semibold">Products Sold</th>
-                <th className="py-3 px-4 font-semibold">Payment</th>
-                <th className="py-3 px-4 text-right font-semibold">Total</th>
-                <th className="py-3 px-4 text-right font-semibold">Profit</th>
-                <th className="py-3 px-4 text-center font-semibold">Status</th>
-                <th className="py-3 px-4 text-right font-semibold">Actions</th>
+                <th className="py-3 px-4 font-semibold">Namba ya Risiti</th>
+                <th className="py-3 px-4 font-semibold">Tarehe & Muda</th>
+                <th className="py-3 px-4 font-semibold">Duka</th>
+                <th className="py-3 px-4 font-semibold">Muuzaji</th>
+                <th className="py-3 px-4 font-semibold">Bidhaa Zilizouzwa</th>
+                <th className="py-3 px-4 font-semibold">Malipo</th>
+                <th className="py-3 px-4 text-right font-semibold">Jumla</th>
+                <th className="py-3 px-4 text-right font-semibold">Faida</th>
+                <th className="py-3 px-4 text-center font-semibold">Hali</th>
+                <th className="py-3 px-4 text-right font-semibold">Vitendo</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
@@ -678,7 +750,7 @@ export const AdminSales: React.FC = () => {
                 <tr>
                   <td colSpan={10} className="py-10 text-center text-slate-500">
                     <Receipt className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                    <p>No sales found.</p>
+                    <p>Hakuna mauzo yaliyopatikana.</p>
                   </td>
                 </tr>
               ) : (
@@ -735,7 +807,7 @@ export const AdminSales: React.FC = () => {
                           onClick={() => showReceipt(sale)}
                           className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition"
                         >
-                          Receipt
+                          Risiti
                         </button>
                         {!isVoided && (
                           <>
@@ -745,7 +817,7 @@ export const AdminSales: React.FC = () => {
                                 className="px-2 py-1 rounded bg-blue-500/15 hover:bg-blue-600 hover:text-white text-blue-300 text-[11px] font-semibold border border-blue-500/30 transition"
                               >
                                 <Pencil className="w-3 h-3 inline mr-0.5" />
-                                Edit
+                                Hariri
                               </button>
                             )}
                             {canVoidSale && (
@@ -756,7 +828,7 @@ export const AdminSales: React.FC = () => {
                                 }}
                                 className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-600 hover:text-white text-rose-300 text-[11px] font-semibold border border-rose-500/30 transition"
                               >
-                                Void
+                                Futa
                               </button>
                             )}
                           </>
@@ -778,7 +850,7 @@ export const AdminSales: React.FC = () => {
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <div className="flex items-center gap-2 text-blue-400">
                 <Pencil className="w-5 h-5" />
-                <h3 className="text-base font-bold text-white">Edit Sale {editingSale.receiptNumber}</h3>
+                <h3 className="text-base font-bold text-white">Hariri Mauzo {editingSale.receiptNumber}</h3>
               </div>
               <button onClick={() => setEditingSale(null)} className="text-slate-400 hover:text-white p-1">
                 <X className="w-5 h-5" />
@@ -786,55 +858,17 @@ export const AdminSales: React.FC = () => {
             </div>
 
             <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-200 text-xs mb-4">
-              <strong>Stock Recalculation:</strong> Editing this sale will reverse the original quantities and apply the new ones automatically.
+              <strong>Hesabu ya Hisa:</strong> Kuhariri mauzo haya kutarudisha kiasi cha awali na kutumia kipya kiotomatiki.
             </div>
 
             <div className="space-y-3 mb-4">
-              {/* Feature: Payment Method Selector */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-slate-300 font-medium text-xs">Payment Method</label>
-                  {editPaymentMethod !== editingSale.paymentMethod && (
-                    <span className="text-[10px] font-semibold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full">
-                      {editingSale.paymentMethod.replace('_', ' ')} → {editPaymentMethod.replace('_', ' ')}
-                    </span>
-                  )}
-                </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[
-                    { id: 'CASH' as PaymentMethod, label: 'Cash', icon: DollarSign },
-                    { id: 'MOBILE_MONEY' as PaymentMethod, label: 'Phone / M-Pesa', icon: Smartphone },
-                    { id: 'CARD' as PaymentMethod, label: 'Card', icon: CreditCard },
-                    { id: 'BANK' as PaymentMethod, label: 'Bank', icon: Landmark },
-                  ].map(m => {
-                    const Icon = m.icon;
-                    const active = editPaymentMethod === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setEditPaymentMethod(m.id)}
-                        className={`flex flex-col items-center justify-center py-2 px-1 rounded-lg text-[10px] font-semibold border transition active:scale-95 ${
-                          active
-                            ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
-                        }`}
-                      >
-                        <Icon className="w-3.5 h-3.5 mb-0.5" />
-                        <span className="truncate max-w-full">{m.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-slate-300 font-medium mb-1">Edit Reason (Optional)</label>
+                <label className="block text-slate-300 font-medium mb-1">Sababu ya Marekebisho (Hiari)</label>
                 <input
                   type="text"
                   value={editReason}
                   onChange={e => setEditReason(e.target.value)}
-                  placeholder="Optional - e.g. Wrong quantity entered"
+                  placeholder="Hiari - Mfano: Kiasi kimewekwa vibaya"
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white"
                 />
               </div>
@@ -845,11 +879,11 @@ export const AdminSales: React.FC = () => {
                   return (
                     <div key={idx} className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center gap-2">
                       <div className="flex-1">
-                        <span className="text-white text-xs font-semibold">{product?.name || 'Unknown'}</span>
+                        <span className="text-white text-xs font-semibold">{product?.name || 'Haijulikani'}</span>
                         <span className="text-slate-500 text-[10px] block">{product?.sku || ''}</span>
                       </div>
                       <div className="w-20">
-                        <label className="text-[10px] text-slate-400 block">Qty</label>
+                        <label className="text-[10px] text-slate-400 block">Idadi</label>
                         <input
                           type="number"
                           min="0"
@@ -867,7 +901,7 @@ export const AdminSales: React.FC = () => {
                         />
                       </div>
                       <div className="w-24">
-                        <label className="text-[10px] text-slate-400 block">Price</label>
+                        <label className="text-[10px] text-slate-400 block">Bei</label>
                         <input
                           type="number"
                           min="0"
@@ -886,7 +920,7 @@ export const AdminSales: React.FC = () => {
                         />
                       </div>
                       <div className="w-20">
-                        <label className="text-[10px] text-slate-400 block">Discount</label>
+                        <label className="text-[10px] text-slate-400 block">Punguzo</label>
                         <input
                           type="number"
                           min="0"
@@ -915,14 +949,14 @@ export const AdminSales: React.FC = () => {
                 onClick={() => setEditingSale(null)}
                 className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 text-xs"
               >
-                Cancel
+                Ghairi
               </button>
               <button
                 onClick={handleSaveEdit}
                 disabled={isEditing}
                 className="px-4 py-2 rounded-lg bg-blue-600 text-white text-xs font-bold"
               >
-                {isEditing ? 'Saving...' : 'Save Changes'}
+                {isEditing ? 'Inahifadhi...' : 'Hifadhi Marekebisho'}
               </button>
             </div>
           </div>
@@ -936,7 +970,7 @@ export const AdminSales: React.FC = () => {
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <div className="flex items-center gap-2 text-rose-400">
                 <Ban className="w-5 h-5" />
-                <h3 className="text-base font-bold text-white">Void Sale {voidingSale.receiptNumber}</h3>
+                <h3 className="text-base font-bold text-white">Futa Mauzo {voidingSale.receiptNumber}</h3>
               </div>
               <button onClick={() => setVoidingSale(null)} className="text-slate-400 hover:text-white p-1">
                 <X className="w-5 h-5" />
@@ -946,27 +980,27 @@ export const AdminSales: React.FC = () => {
             <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-200 text-xs mb-4 flex items-start gap-2">
               <RotateCcw className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div>
-                <strong>Automatic Stock Restoration:</strong> Voiding this transaction will restock{' '}
-                <strong>{voidingSale.items.reduce((s, i) => s + i.quantity, 0)} units</strong> to inventory.
+                <strong>Kurejesha Hisa Kiotomatiki:</strong> Kufuta muamala huu kutarejesha{' '}
+                <strong>{voidingSale.items.reduce((s, i) => s + i.quantity, 0)} vitu</strong> kwenye hisa.
               </div>
             </div>
 
             <div className="space-y-3 text-xs mb-5">
-              <label className="block text-slate-300 font-semibold mb-1">Cancellation Reason *</label>
+              <label className="block text-slate-300 font-semibold mb-1">Sababu ya Kufuta *</label>
               <textarea
                 required
                 rows={3}
                 value={voidReason}
                 onChange={e => setVoidReason(e.target.value)}
-                placeholder="e.g. Customer returned items..."
+                placeholder="Mfano: Mteja amerudisha bidhaa..."
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-white"
               />
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
-              <button onClick={() => setVoidingSale(null)} className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 text-xs">Cancel</button>
+              <button onClick={() => setVoidingSale(null)} className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 text-xs">Ghairi</button>
               <button onClick={handleExecuteVoid} disabled={isVoiding} className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-bold">
-                {isVoiding ? 'Processing...' : 'Confirm Void & Restore Stock'}
+                {isVoiding ? 'Inachakata...' : 'Thibitisha Kufuta & Kurejesha Hisa'}
               </button>
             </div>
           </div>
