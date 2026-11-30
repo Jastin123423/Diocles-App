@@ -3,29 +3,33 @@ import {
   Truck,
   Plus,
   Trash2,
-  Calendar,
-  DollarSign,
   Search,
-  CheckCircle,
   X,
-  AlertCircle,
-  FileText,
   Pencil,
   Package,
   Check,
   ChevronDown,
   Loader2,
+  Calendar,
+  FileDown,
+  AlertCircle,
   ArrowLeft,
+  CheckCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PurchaseService } from '../../services/purchaseService';
-import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import { downloadPurchasesPdf } from '../../services/pdfService';
+import {
+  formatCurrency,
+  formatDateTime,
+  toEATYMD,
+  getEATDateOffsetYMD,
+  getEATMonthStartYMD,
+} from '../../utils/formatters';
 import type { Purchase } from '../../types';
 
 const PAGE_SIZE = 15;
-
-// Minimum number of products shown in the dropdown before any search
-const MIN_PRODUCTS_SHOWN = 6;
+type DatePreset = 'TODAY' | 'WEEK' | 'MONTH' | 'CUSTOM';
 
 interface PurchaseItemInput {
   productId: string;
@@ -33,11 +37,6 @@ interface PurchaseItemInput {
   unitCost: number | string;
 }
 
-// ─────────────────────────────────────────────────────────────
-// Inline ProductSearchSelect — used per line-item row
-// Search box stays pinned at top; results list scrolls below.
-// Always shows at least MIN_PRODUCTS_SHOWN products by default.
-// ─────────────────────────────────────────────────────────────
 interface ProductLike {
   id: string;
   name: string;
@@ -48,205 +47,135 @@ interface ProductLike {
   sellingPrice?: number;
 }
 
-const ProductSearchSelect: React.FC<{
+// ─────────────────────────────────────────────────────────────
+// Persistent PurchaseProductSearchBar — matches mobile exactly.
+// Stays visible so the user can add many products continuously.
+// ─────────────────────────────────────────────────────────────
+const PurchaseProductSearchBar: React.FC<{
   products: ProductLike[];
-  value: string;
-  onChange: (productId: string) => void;
+  selectedProductIds: Set<string>;
+  onSelectProduct: (product: ProductLike) => void;
   currencySymbol?: string;
   placeholder?: string;
-}> = ({ products, value, onChange, currencySymbol = 'TSh', placeholder = 'Search name or SKU...' }) => {
-  const [isOpen, setIsOpen] = useState(false);
+  autoFocus?: boolean;
+}> = ({
+  products,
+  selectedProductIds,
+  onSelectProduct,
+  currencySymbol = 'TSh',
+  placeholder = 'Search product by name or SKU to add...',
+  autoFocus = false,
+}) => {
   const [query, setQuery] = useState('');
-  const [highlightIdx, setHighlightIdx] = useState(0);
+  const [isFocused, setIsFocused] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
 
-  const selectedProduct = useMemo(
-    () => products.find(p => p.id === value),
-    [products, value]
-  );
-
-  // Filtered results: when no query, show at least MIN_PRODUCTS_SHOWN products
-  // (or everything, capped at 100). When there is a query, apply token match.
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) {
-      // Always show at least MIN_PRODUCTS_SHOWN (up to 100) so the user can browse
-      const min = Math.max(MIN_PRODUCTS_SHOWN, MIN_PRODUCTS_SHOWN);
-      return products.slice(0, Math.max(min, Math.min(products.length, 100)));
-    }
+    if (!q) return [];
     const tokens = q.split(/\s+/);
     return products
       .filter(p => {
         const hay = `${p.name} ${p.sku}`.toLowerCase();
         return tokens.every(t => hay.includes(t));
       })
-      .slice(0, 100);
+      .slice(0, 50);
   }, [products, query]);
 
-  useEffect(() => { setHighlightIdx(0); }, [query, isOpen]);
-
   useEffect(() => {
-    if (!isOpen || !listRef.current) return;
-    const el = listRef.current.querySelector(`[data-idx="${highlightIdx}"]`) as HTMLElement | null;
-    el?.scrollIntoView({ block: 'nearest' });
-  }, [highlightIdx, isOpen]);
+    if (autoFocus) setTimeout(() => inputRef.current?.focus(), 60);
+  }, [autoFocus]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (isOpen) setTimeout(() => inputRef.current?.focus(), 30);
-    else setQuery('');
-  }, [isOpen]);
-
-  const handleSelect = (productId: string) => {
-    onChange(productId);
-    setIsOpen(false);
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setHighlightIdx(i => Math.min(i + 1, filtered.length - 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setHighlightIdx(i => Math.max(i - 1, 0));
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (filtered[highlightIdx]) handleSelect(filtered[highlightIdx].id);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setIsOpen(false);
-    }
+  const handleSelect = (product: ProductLike) => {
+    onSelectProduct(product);
+    setQuery('');
+    setTimeout(() => inputRef.current?.focus(), 20);
   };
 
   return (
-    <div ref={containerRef} className="relative">
-      <button
-        type="button"
-        onClick={() => setIsOpen(o => !o)}
-        className={`w-full flex items-center justify-between gap-2 bg-slate-900 border rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-          isOpen ? 'border-blue-500 ring-1 ring-blue-500/30' : 'border-slate-800 hover:border-slate-700'
-        }`}
-      >
-        <span className="flex items-center gap-2 min-w-0 flex-1">
-          <Package className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-          {selectedProduct ? (
-            <span className="min-w-0">
-              <span className="block text-white font-medium truncate leading-tight">
-                {selectedProduct.name}
-              </span>
-              <span className="block text-[10px] text-slate-500 font-mono leading-tight mt-0.5">
-                {selectedProduct.sku} • Stock: {selectedProduct.currentStock} {selectedProduct.unit}
-              </span>
-            </span>
-          ) : (
-            <span className="text-slate-500 truncate">Select a product...</span>
-          )}
-        </span>
-        <ChevronDown className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
-      </button>
-
-      {isOpen && (
-        <div
-          className="absolute z-50 mt-1 left-0 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl w-[440px] max-w-[calc(100vw-4rem)] flex flex-col animate-in fade-in slide-in-from-top-1"
-        >
-          {/* Pinned search header — always visible, never overlaps the list */}
-          <div className="p-2.5 border-b border-slate-800 shrink-0">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                ref={inputRef}
-                type="text"
-                value={query}
-                onChange={e => setQuery(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={placeholder}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-8 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white p-0.5"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-            <p className="text-[10px] text-slate-500 mt-1.5">
-              {query
-                ? `${filtered.length} match${filtered.length === 1 ? '' : 'es'} — scroll to see more`
-                : `Showing first ${filtered.length} of ${products.length} — type to search`}
-            </p>
-          </div>
-
-          {/* Scrollable results — fixed height so at least MIN_PRODUCTS_SHOWN visible */}
-          <div
-            ref={listRef}
-            className="overflow-y-auto"
-            style={{ maxHeight: '320px' }}
+    <div className="space-y-1.5">
+      <div className="relative">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          ref={inputRef}
+          type="text"
+          value={query}
+          onChange={e => setQuery(e.target.value)}
+          onFocus={() => setIsFocused(true)}
+          onBlur={() => setTimeout(() => setIsFocused(false), 180)}
+          placeholder={placeholder}
+          autoComplete="off"
+          className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-9 pr-8 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+        />
+        {query && (
+          <button
+            type="button"
+            onClick={() => {
+              setQuery('');
+              inputRef.current?.focus();
+            }}
+            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-1"
+            aria-label="Clear search"
           >
-            {filtered.length === 0 ? (
-              <div className="p-6 text-center">
-                <Package className="w-7 h-7 mx-auto text-slate-600 mb-2" />
-                <p className="text-xs text-slate-500">No products match "{query}"</p>
-                <p className="text-[10px] text-slate-600 mt-1">Try a shorter search or check the SKU</p>
-              </div>
-            ) : (
-              filtered.map((p, idx) => {
-                const isSelected = p.id === value;
-                const isHighlighted = idx === highlightIdx;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    data-idx={idx}
-                    onMouseEnter={() => setHighlightIdx(idx)}
-                    onClick={() => handleSelect(p.id)}
-                    className={`w-full text-left px-3 py-2 border-b border-slate-800/40 last:border-b-0 transition flex items-center gap-2 ${
-                      isHighlighted ? 'bg-slate-800/60' : 'hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-medium text-white truncate">{p.name}</span>
-                        {isSelected && <Check className="w-3 h-3 text-blue-400 shrink-0" />}
-                      </div>
-                      <div className="flex items-center gap-3 mt-0.5 text-[10px] text-slate-500 font-mono">
-                        <span>{p.sku}</span>
-                        <span className={p.currentStock <= 0 ? 'text-rose-400' : ''}>
-                          Stock: {p.currentStock} {p.unit}
-                        </span>
-                        {p.purchasePrice !== undefined && p.purchasePrice !== null && (
-                          <span className="text-amber-400/80">
-                            Cost: {formatCurrency(p.purchasePrice, currencySymbol)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
 
-          {/* Footer hint */}
-          <div className="flex items-center justify-between px-3 py-1.5 border-t border-slate-800 bg-slate-950/60 text-[10px] text-slate-500 shrink-0">
-            <span>↑↓ navigate • Enter select • Esc close</span>
-            <span>{products.length} products</span>
-          </div>
+      {query.trim() ? (
+        <div className="max-h-52 overflow-y-auto rounded-lg bg-slate-950 border border-slate-700/90 divide-y divide-slate-800/70 shadow-xl">
+          {filtered.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[11px] text-slate-500">
+              No products match &quot;{query.trim()}&quot;
+            </div>
+          ) : (
+            filtered.map(p => {
+              const isAdded = selectedProductIds.has(p.id);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => handleSelect(p)}
+                  className="group w-full text-left px-3 py-2.5 hover:bg-slate-800/80 active:bg-slate-800 transition flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-white truncate">{p.name}</span>
+                      {isAdded && (
+                        <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold shrink-0 flex items-center gap-0.5">
+                          <Check className="w-2.5 h-2.5" />
+                          Added
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center flex-wrap gap-x-3 gap-y-0.5 mt-0.5 text-[10px] text-slate-400 font-mono">
+                      <span>{p.sku}</span>
+                      <span className={p.currentStock <= 0 ? 'text-rose-400' : 'text-slate-400'}>
+                        Stock: {p.currentStock} {p.unit}
+                      </span>
+                      {p.purchasePrice !== undefined && p.purchasePrice !== null && (
+                        <span className="text-amber-400/90">
+                          Cost: {formatCurrency(p.purchasePrice, currencySymbol)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <span className="w-6 h-6 rounded-lg bg-blue-600/25 group-hover:bg-blue-600 text-blue-300 group-hover:text-white flex items-center justify-center shrink-0 transition">
+                    <Plus className="w-3.5 h-3.5" />
+                  </span>
+                </button>
+              );
+            })
+          )}
         </div>
+      ) : (
+        isFocused && (
+          <p className="text-[10px] text-slate-500 px-1">
+            Type product name or SKU to search and add multiple products ({products.length} available)
+          </p>
+        )
       )}
     </div>
   );
@@ -261,12 +190,29 @@ export const AdminPurchases: React.FC = () => {
   const [isEditMode, setIsEditMode] = useState(false);
   const [editingPurchase, setEditingPurchase] = useState<Purchase | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [datePreset, setDatePreset] = useState<DatePreset>('TODAY');
+  const [startDate, setStartDate] = useState(() => toEATYMD());
+  const [endDate, setEndDate] = useState(() => toEATYMD());
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
-  // Pagination state
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
 
-  // Purchase Form state
+  useEffect(() => {
+    if (datePreset === 'CUSTOM') return;
+    const todayStr = toEATYMD();
+    if (datePreset === 'TODAY') {
+      setStartDate(todayStr);
+      setEndDate(todayStr);
+    } else if (datePreset === 'WEEK') {
+      setStartDate(getEATDateOffsetYMD(-6));
+      setEndDate(todayStr);
+    } else if (datePreset === 'MONTH') {
+      setStartDate(getEATMonthStartYMD());
+      setEndDate(todayStr);
+    }
+  }, [datePreset]);
+
   const [purchaseShopId, setPurchaseShopId] = useState('');
   const [supplierName, setSupplierName] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
@@ -287,25 +233,20 @@ export const AdminPurchases: React.FC = () => {
     return assigned.length === 0 || assigned.includes(s.id);
   });
 
-  const activeShopId =
-    purchaseShopId ||
-    currentShop?.id ||
-    (selectedShopId !== 'ALL' ? selectedShopId : '') ||
-    availableShops[0]?.id ||
-    '';
-
   const shopProducts = dbState.products.filter(
     p => !purchaseShopId || purchaseShopId === 'ALL' || p.shopId === purchaseShopId
   );
 
-  // ✅ 1. Fetch + filter by search (UNCHANGED behavior)
-  // ✅ 2. Sort newest → oldest (newest first)
   const purchases = useMemo(() => {
     const filtered = PurchaseService.getPurchases(
       {
         shopId: isSeller
-          ? (currentShop?.id || selectedShopId)
-          : (selectedShopId === 'ALL' ? undefined : selectedShopId),
+          ? currentShop?.id || selectedShopId
+          : selectedShopId === 'ALL'
+          ? undefined
+          : selectedShopId,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
       },
       currentUser
     ).filter(purchase => {
@@ -326,20 +267,73 @@ export const AdminPurchases: React.FC = () => {
       return false;
     });
 
-    // Sort: newest first (top) → oldest (bottom)
     return [...filtered].sort((a, b) => {
       const da = new Date(a.createdAt).getTime();
       const db = new Date(b.createdAt).getTime();
       return db - da;
     });
-  }, [dbState.purchases, searchQuery, selectedShopId, currentShop, currentUser, isSeller]);
+  }, [
+    dbState.purchases,
+    searchQuery,
+    selectedShopId,
+    currentShop,
+    currentUser,
+    isSeller,
+    startDate,
+    endDate,
+  ]);
 
-  // Reset pagination when search or shop changes
+  const totalSpend = useMemo(
+    () => purchases.reduce((sum, p) => sum + (p.totalAmount || 0), 0),
+    [purchases]
+  );
+
+  const selectedShopName = useMemo(() => {
+    if (isSeller) return currentShop?.name || 'Assigned Shop';
+    if (selectedShopId === 'ALL') return 'All Shops';
+    return dbState.shops.find(s => s.id === selectedShopId)?.name || 'Selected Shop';
+  }, [isSeller, currentShop, selectedShopId, dbState.shops]);
+
+  const periodLabel = useMemo(() => {
+    switch (datePreset) {
+      case 'TODAY': return 'Today';
+      case 'WEEK': return 'Last 7 Days';
+      case 'MONTH': return 'This Month';
+      case 'CUSTOM': return 'Custom Range';
+      default: return 'Today';
+    }
+  }, [datePreset]);
+
+  const handleDownloadPdf = async () => {
+    setIsGeneratingPdf(true);
+    try {
+      const result = await downloadPurchasesPdf({
+        purchases,
+        shopName: selectedShopName,
+        periodLabel,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        settings,
+      });
+
+      addToast({
+        type: result.success ? 'success' : 'error',
+        title: result.success ? 'Purchases PDF Downloaded' : 'PDF Download Failed',
+        description: result.success
+          ? result.openError
+            ? `Saved to ${result.path}. (${result.openError})`
+            : `Saved to ${result.path} and opened.`
+          : result.error || 'Could not generate purchases PDF.',
+      });
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [searchQuery, selectedShopId]);
+  }, [searchQuery, selectedShopId, datePreset, startDate, endDate]);
 
-  // Visible slice
   const visiblePurchases = purchases.slice(0, visibleCount);
   const hasMore = purchases.length > visibleCount;
   const remaining = purchases.length - visibleCount;
@@ -351,10 +345,7 @@ export const AdminPurchases: React.FC = () => {
       setIsLoadingMore(false);
     }, 300);
   };
-
-  const handleSeeLess = () => {
-    setVisibleCount(PAGE_SIZE);
-  };
+  const handleSeeLess = () => setVisibleCount(PAGE_SIZE);
 
   const openNewPurchaseModal = () => {
     const targetShop =
@@ -368,17 +359,7 @@ export const AdminPurchases: React.FC = () => {
     setNotes('');
     setIsEditMode(false);
     setEditingPurchase(null);
-
-    const prodList = dbState.products.filter(p => p.shopId === targetShop);
-    const initialProd = prodList[0] || dbState.products[0];
-
-    setItems([
-      {
-        productId: initialProd?.id || '',
-        quantity: '',
-        unitCost: initialProd?.purchasePrice ? initialProd.purchasePrice.toString() : '',
-      },
-    ]);
+    setItems([]);
     setFormError('');
     setIsModalOpen(true);
   };
@@ -391,7 +372,6 @@ export const AdminPurchases: React.FC = () => {
     setInvoiceNumber(purchase.invoiceNumber || '');
     setPaymentStatus(purchase.paymentStatus);
     setNotes(purchase.notes || '');
-
     setItems(
       (purchase.items || []).map(item => ({
         productId: item.productId,
@@ -399,21 +379,40 @@ export const AdminPurchases: React.FC = () => {
         unitCost: item.unitCost.toString(),
       }))
     );
-
     setFormError('');
     setIsModalOpen(true);
   };
 
-  const addItemRow = () => {
-    const prodList = dbState.products.filter(p => !purchaseShopId || p.shopId === purchaseShopId);
-    const prod = prodList[0] || dbState.products[0];
+  const selectedProductIds = useMemo(
+    () => new Set(items.map(i => i.productId).filter(Boolean)),
+    [items]
+  );
+
+  const handleSelectPurchaseProduct = (product: ProductLike) => {
+    setFormError('');
+    const existingIndex = items.findIndex(i => i.productId === product.id);
+    if (existingIndex !== -1) {
+      setItems(prev => {
+        const target = prev[existingIndex];
+        return [target, ...prev.filter((_, idx) => idx !== existingIndex)];
+      });
+      addToast({
+        type: 'info',
+        title: 'Already Added',
+        description: `${product.name} is already in your purchase list — adjust its quantity below.`,
+      });
+      return;
+    }
     setItems(prev => [
-      ...prev,
       {
-        productId: prod?.id || '',
+        productId: product.id,
         quantity: '',
-        unitCost: prod?.purchasePrice ? prod.purchasePrice.toString() : '',
+        unitCost:
+          product.purchasePrice !== undefined && product.purchasePrice !== null
+            ? product.purchasePrice.toString()
+            : '',
       },
+      ...prev,
     ]);
   };
 
@@ -491,12 +490,13 @@ export const AdminPurchases: React.FC = () => {
         },
         currentUser
       );
-
       if (res.success) {
         addToast({
           type: 'success',
           title: 'Purchase Updated',
-          description: `Purchase ${editingPurchase.purchaseNumber || editingPurchase.id} updated. Stock recalculated.`,
+          description: `Purchase ${
+            editingPurchase.purchaseNumber || editingPurchase.id
+          } updated. Stock recalculated.`,
         });
         setIsModalOpen(false);
         setEditingPurchase(null);
@@ -516,7 +516,6 @@ export const AdminPurchases: React.FC = () => {
         },
         currentUser
       );
-
       if (res.success) {
         addToast({
           type: 'success',
@@ -530,29 +529,28 @@ export const AdminPurchases: React.FC = () => {
     }
   };
 
+  const closeModal = () => {
+    setIsModalOpen(false);
+    setEditingPurchase(null);
+    setIsEditMode(false);
+  };
+
   // ─────────────────────────────────────────────────────────────
-  // FULL-SCREEN Record Stock In / Purchase Page
-  // Renders in place of the list view when isModalOpen is true.
+  // Full-screen form (matches mobile modal flow)
   // ─────────────────────────────────────────────────────────────
   if (isModalOpen && canRecordPurchase) {
     return (
       <div className="flex-1 flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
-        {/* Full-screen header bar */}
         <div className="px-6 py-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => {
-                setIsModalOpen(false);
-                setEditingPurchase(null);
-                setIsEditMode(false);
-              }}
+              onClick={closeModal}
               className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back</span>
             </button>
-
             <div className="flex items-center gap-2 min-w-0">
               {isEditMode ? (
                 <Pencil className="w-5 h-5 text-amber-400 shrink-0" />
@@ -561,9 +559,7 @@ export const AdminPurchases: React.FC = () => {
               )}
               <div className="min-w-0">
                 <h2 className="text-base font-bold text-white truncate">
-                  {editingPurchase
-                    ? 'Edit Purchase / Correct Quantity'
-                    : 'Record Stock In / Purchase'}
+                  {editingPurchase ? 'Edit Purchase / Correct Quantity' : 'Record Stock In / Purchase'}
                 </h2>
                 <p className="text-[11px] text-slate-400 truncate">
                   {isEditMode
@@ -573,7 +569,6 @@ export const AdminPurchases: React.FC = () => {
               </div>
             </div>
           </div>
-
           <div className="flex items-center gap-2 shrink-0">
             <div className="hidden md:block text-right mr-2">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
@@ -585,20 +580,14 @@ export const AdminPurchases: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => {
-                setIsModalOpen(false);
-                setEditingPurchase(null);
-                setIsEditMode(false);
-              }}
+              onClick={closeModal}
               className="text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-800 transition"
-              title="Close"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Scrollable form body */}
         <div className="flex-1 overflow-y-auto">
           <div className="max-w-5xl mx-auto px-6 py-6">
             {formError && (
@@ -609,12 +598,10 @@ export const AdminPurchases: React.FC = () => {
             )}
 
             <form onSubmit={handleSavePurchase} className="space-y-6 text-xs">
-              {/* Section: Purchase details */}
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
                 <h3 className="text-[11px] uppercase tracking-wider text-slate-400 font-bold mb-4">
                   Purchase Details
                 </h3>
-
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {!isEditMode && (
                     <div className="md:col-span-2">
@@ -634,7 +621,6 @@ export const AdminPurchases: React.FC = () => {
                       </select>
                     </div>
                   )}
-
                   <div>
                     <label className="block text-slate-300 font-medium mb-1.5">
                       Supplier / Vendor Name (Optional)
@@ -647,7 +633,6 @@ export const AdminPurchases: React.FC = () => {
                       className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                     />
                   </div>
-
                   <div>
                     <label className="block text-slate-300 font-medium mb-1.5">
                       Vendor Invoice # (Optional)
@@ -663,20 +648,15 @@ export const AdminPurchases: React.FC = () => {
                 </div>
               </div>
 
-              {/* Section: Line items */}
+              {/* Line items — uses the SAME persistent search bar as mobile */}
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
                 <div className="flex items-center justify-between mb-4">
                   <h3 className="text-[11px] uppercase tracking-wider text-slate-400 font-bold">
                     {isEditMode ? 'Correct Item Quantities / Costs' : 'Received Inventory Items'}
                   </h3>
-                  <button
-                    type="button"
-                    onClick={addItemRow}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 font-semibold text-[11px] transition"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Item</span>
-                  </button>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                    {items.length} {items.length === 1 ? 'item' : 'items'} selected
+                  </span>
                 </div>
 
                 {isEditMode && (
@@ -689,87 +669,104 @@ export const AdminPurchases: React.FC = () => {
                   </div>
                 )}
 
-                {/* Column headers for clarity */}
-                <div className="hidden md:grid grid-cols-[1fr_100px_130px_120px_40px] gap-2 px-2.5 pb-2 text-[10px] uppercase tracking-wider text-slate-500 font-semibold border-b border-slate-800 mb-2">
-                  <div>Product</div>
-                  <div className="text-center">Quantity</div>
-                  <div className="text-center">Unit Cost</div>
-                  <div className="text-right">Line Total</div>
-                  <div></div>
-                </div>
+                <PurchaseProductSearchBar
+                  products={shopProducts.length > 0 ? shopProducts : dbState.products}
+                  selectedProductIds={selectedProductIds}
+                  onSelectProduct={handleSelectPurchaseProduct}
+                  currencySymbol={settings.currencySymbol}
+                  placeholder="Search product by name or SKU to add..."
+                  autoFocus={!isEditMode}
+                />
 
-                <div className="space-y-2">
-                  {items.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 grid grid-cols-1 md:grid-cols-[1fr_100px_130px_120px_40px] gap-2 items-center"
-                    >
-                      <div className="min-w-0">
-                        <ProductSearchSelect
-                          products={shopProducts.length > 0 ? shopProducts : dbState.products}
-                          value={item.productId}
-                          onChange={productId => updateItemRow(idx, 'productId', productId)}
-                          currencySymbol={settings.currencySymbol}
-                          placeholder="Search name or SKU..."
-                        />
-                      </div>
-
-                      <div className="md:w-full">
-                        <input
-                          type="number"
-                          min="0"
-                          value={item.quantity}
-                          onChange={e => updateItemRow(idx, 'quantity', e.target.value)}
-                          placeholder="Qty"
-                          className="w-full bg-slate-900 border border-slate-800 rounded px-2 py-2 text-white font-mono text-center focus:outline-none focus:ring-1 focus:ring-blue-500"
-                        />
-                      </div>
-
-                      <div className="md:w-full">
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          value={item.unitCost}
-                          onChange={e => updateItemRow(idx, 'unitCost', e.target.value)}
-                          placeholder="Cost"
-                          className="w-full bg-slate-900 border border-slate-800 rounded px-2 py-2 text-white font-mono text-center focus:outline-none focus:ring-1 focus:ring-blue-500"
-                        />
-                      </div>
-
-                      <div className="text-right font-mono font-bold text-white text-sm px-1">
-                        {formatCurrency(
-                          (parseFloat(item.quantity as string) || 0) *
-                            (parseFloat(item.unitCost as string) || 0),
-                          settings.currencySymbol
-                        )}
-                      </div>
-
-                      <div className="flex justify-end md:justify-center">
-                        {items.length > 1 ? (
-                          <button
-                            type="button"
-                            onClick={() => removeItemRow(idx)}
-                            className="text-slate-500 hover:text-rose-400 p-1.5 rounded hover:bg-slate-800 transition"
-                            title="Remove item"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        ) : (
-                          <div className="w-7" />
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                {items.length === 0 ? (
+                  <div className="mt-3 p-4 rounded-lg bg-slate-950/60 border border-dashed border-slate-800 text-center">
+                    <Package className="w-6 h-6 text-slate-600 mx-auto mb-1" />
+                    <p className="text-[11px] text-slate-400">
+                      Search above and tap products to add them to this purchase.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="mt-3 space-y-2.5 max-h-96 overflow-y-auto pr-1">
+                    {items.map((item, idx) => {
+                      const prod = dbState.products.find(p => p.id === item.productId);
+                      return (
+                        <div
+                          key={item.productId || idx}
+                          className="p-2.5 rounded-lg bg-slate-950 border border-slate-800"
+                        >
+                          <div className="grid grid-cols-[1fr_100px_140px_140px_40px] gap-2 items-end">
+                            <div className="min-w-0 flex items-center gap-2 pb-1">
+                              <Package className="w-4 h-4 text-blue-400 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-white font-semibold truncate leading-tight text-xs">
+                                  {prod?.name || 'Unknown Product'}
+                                </div>
+                                {prod && (
+                                  <div className="text-[10px] text-slate-400 font-mono leading-tight mt-0.5">
+                                    {prod.sku} • Stock: {prod.currentStock} {prod.unit}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div>
+                              <label className="block text-slate-500 text-[10px] mb-0.5">Qty</label>
+                              <input
+                                type="number"
+                                min="0"
+                                value={item.quantity}
+                                onChange={e => updateItemRow(idx, 'quantity', e.target.value)}
+                                placeholder="0"
+                                className="w-full bg-slate-900 border border-slate-800 rounded px-2 py-2 text-white font-mono text-xs text-center focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-slate-500 text-[10px] mb-0.5">
+                                Unit Cost ({settings.currencySymbol})
+                              </label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={item.unitCost}
+                                onChange={e => updateItemRow(idx, 'unitCost', e.target.value)}
+                                placeholder="0"
+                                className="w-full bg-slate-900 border border-slate-800 rounded px-2 py-2 text-white font-mono text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                            </div>
+                            <div className="text-right">
+                              <label className="block text-slate-500 text-[10px] mb-0.5 text-right">
+                                Subtotal
+                              </label>
+                              <div className="font-mono font-bold text-white text-xs truncate py-2">
+                                {formatCurrency(
+                                  (parseFloat(item.quantity as string) || 0) *
+                                    (parseFloat(item.unitCost as string) || 0),
+                                  settings.currencySymbol
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex justify-center pb-1">
+                              <button
+                                type="button"
+                                onClick={() => removeItemRow(idx)}
+                                className="text-slate-500 hover:text-rose-400 p-1.5 rounded-lg hover:bg-rose-500/10 transition"
+                                title="Remove item"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              {/* Section: Payment & notes */}
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
                 <h3 className="text-[11px] uppercase tracking-wider text-slate-400 font-bold mb-4">
                   Payment & Notes
                 </h3>
-
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-slate-300 font-medium mb-1.5">Payment Status</label>
@@ -783,7 +780,6 @@ export const AdminPurchases: React.FC = () => {
                       <option value="UNPAID">Pending / On Credit</option>
                     </select>
                   </div>
-
                   <div>
                     <label className="block text-slate-300 font-medium mb-1.5">Notes</label>
                     <input
@@ -797,7 +793,6 @@ export const AdminPurchases: React.FC = () => {
                 </div>
               </div>
 
-              {/* Sticky action footer */}
               <div className="sticky bottom-0 -mx-6 px-6 py-4 bg-slate-900/95 backdrop-blur border-t border-slate-800 flex items-center justify-between gap-3">
                 <div className="text-xs">
                   <div className="text-slate-400 text-[10px] uppercase tracking-wider font-semibold">
@@ -807,15 +802,10 @@ export const AdminPurchases: React.FC = () => {
                     {formatCurrency(calculatedTotal, settings.currencySymbol)}
                   </div>
                 </div>
-
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsModalOpen(false);
-                      setEditingPurchase(null);
-                      setIsEditMode(false);
-                    }}
+                    onClick={closeModal}
                     className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition"
                   >
                     Cancel
@@ -826,7 +816,9 @@ export const AdminPurchases: React.FC = () => {
                   >
                     <CheckCircle className="w-4 h-4" />
                     <span>
-                      {editingPurchase ? 'Update Purchase & Recalculate Stock' : 'Record & Ingest Stock'}
+                      {editingPurchase
+                        ? 'Update Purchase & Recalculate Stock'
+                        : 'Record & Ingest Stock'}
                     </span>
                   </button>
                 </div>
@@ -839,166 +831,289 @@ export const AdminPurchases: React.FC = () => {
   }
 
   // ─────────────────────────────────────────────────────────────
-  // LIST VIEW (purchases table) — unchanged
+  // LIST VIEW — now mirrors mobile: KPI cards, PDF, period filter
   // ─────────────────────────────────────────────────────────────
   return (
-    <div id="admin-purchases-view" className="flex-1 p-6 bg-slate-950 text-slate-100 overflow-y-auto">
+    <div
+      id="admin-purchases-view"
+      className="flex-1 p-6 bg-slate-950 text-slate-100 overflow-y-auto"
+    >
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-800">
-        <div>
-          <h2 className="text-xl font-bold text-white tracking-tight">Supplier Purchases & Stock In</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Log procurement orders, record cost of goods, and automatically increase inventory counts
-          </p>
+      <div className="flex flex-col gap-4 mb-5 pb-4 border-b border-slate-800">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-bold text-white tracking-tight">Supplier Purchases</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Log procurement orders, record cost of goods, and automatically increase inventory
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isGeneratingPdf}
+              className="flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-100 border border-slate-700 font-semibold text-xs shadow transition disabled:opacity-50"
+            >
+              {isGeneratingPdf ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FileDown className="w-4 h-4 text-blue-400" />
+              )}
+              <span>{isGeneratingPdf ? 'Saving PDF...' : 'Download PDF'}</span>
+            </button>
+            {canRecordPurchase && (
+              <button
+                id="new-purchase-btn"
+                onClick={openNewPurchaseModal}
+                className="flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold text-xs shadow-lg transition"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Record Purchase</span>
+              </button>
+            )}
+          </div>
         </div>
 
-        {canRecordPurchase && (
-          <button
-            id="new-purchase-btn"
-            onClick={openNewPurchaseModal}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-lg transition"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Record Supplier Purchase</span>
-          </button>
-        )}
+        {/* KPI cards — matches mobile summary */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+          <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
+              Orders ({periodLabel})
+            </span>
+            <span className="text-lg font-bold text-white font-mono">{purchases.length}</span>
+          </div>
+          <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
+            <span className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider block">
+              Total Spend
+            </span>
+            <span className="text-lg font-bold text-blue-400 font-mono">
+              {formatCurrency(totalSpend, settings.currencySymbol)}
+            </span>
+          </div>
+        </div>
       </div>
 
-      {/* Toolbar */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 mb-5 flex items-center justify-between gap-3 text-xs">
-        <div className="relative max-w-md flex-1">
+      {/* Toolbar: Period + Search (parity with mobile) */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 mb-4 space-y-3 text-xs">
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-slate-400">
+            <Calendar className="w-3.5 h-3.5 shrink-0" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider">
+              Filter Period
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1.5 max-w-2xl">
+            {(
+              [
+                { id: 'TODAY', label: 'Day',
+                  activeClass: 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30',
+                  idleClass: 'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20' },
+                { id: 'WEEK', label: 'Week',
+                  activeClass: 'bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-500/30',
+                  idleClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20' },
+                { id: 'MONTH', label: 'Month',
+                  activeClass: 'bg-violet-600 border-violet-500 text-white shadow-md shadow-violet-500/30',
+                  idleClass: 'bg-violet-500/10 border-violet-500/30 text-violet-300 hover:bg-violet-500/20' },
+                { id: 'CUSTOM', label: 'Custom',
+                  activeClass: 'bg-amber-500 border-amber-400 text-white shadow-md shadow-amber-500/30',
+                  idleClass: 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20' },
+              ] as const
+            ).map(preset => {
+              const isActive = datePreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => setDatePreset(preset.id)}
+                  className={`py-2 rounded-lg border text-[11px] font-semibold transition active:scale-95 ${
+                    isActive ? preset.activeClass : preset.idleClass
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          {datePreset === 'CUSTOM' && (
+            <div className="grid grid-cols-2 gap-2 pt-1 max-w-md">
+              <div>
+                <label className="text-[10px] text-slate-500 block mb-1">From</label>
+                <input
+                  type="date"
+                  value={startDate}
+                  onChange={e => setStartDate(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] text-slate-500 block mb-1">To</label>
+                <input
+                  type="date"
+                  value={endDate}
+                  onChange={e => setEndDate(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="relative w-full">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
           <input
             type="text"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            placeholder="Search by supplier, product, or invoice #..."
-            className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            placeholder="Search supplier, product, invoice #..."
+            className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-8 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300"
+              aria-label="Clear search"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
-        <div className="text-slate-400 font-medium">
-          Total Purchase Orders: <span className="text-white font-bold">{purchases.length}</span>
+        <div className="flex items-center justify-between text-slate-400 font-medium">
+          <span className="text-[11px] font-mono text-slate-500">
+            {startDate === endDate
+              ? startDate
+              : `${startDate || 'Start'} → ${endDate || 'Now'}`}
+          </span>
+          <span>
+            Total: <span className="text-white font-bold">{purchases.length}</span>
+          </span>
         </div>
       </div>
 
-      {/* Purchases Table */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
-                <th className="py-3 px-4 font-semibold">Date</th>
-                <th className="py-3 px-4 font-semibold">Supplier Name</th>
-                <th className="py-3 px-4 font-semibold">Invoice / Ref #</th>
-                <th className="py-3 px-4 font-semibold">Items Received</th>
-                <th className="py-3 px-4 font-semibold">Payment Status</th>
-                <th className="py-3 px-4 text-right font-semibold">Total Cost</th>
-                {canRecordPurchase && (
-                  <th className="py-3 px-4 text-right font-semibold">Actions</th>
-                )}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60">
-              {purchases.length === 0 ? (
-                <tr>
-                  <td colSpan={canRecordPurchase ? 7 : 6} className="py-10 text-center text-slate-500">
-                    <Truck className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                    <p>No supplier purchases recorded yet.</p>
-                  </td>
-                </tr>
-              ) : (
-                visiblePurchases.map(purchase => (
-                  <tr key={purchase.id} className="hover:bg-slate-850/60 transition">
-                    <td className="py-3.5 px-4 text-slate-400 font-mono">
-                      {formatDateTime(purchase.createdAt)}
-                    </td>
-                    <td className="py-3.5 px-4 font-bold text-white">{purchase.supplierName}</td>
-                    <td className="py-3.5 px-4 font-mono text-slate-400">
-                      {purchase.invoiceNumber || '—'}
-                    </td>
-                    <td className="py-3.5 px-4 text-slate-300">
-                      <div>{(purchase.items || []).length} items</div>
-                      <div className="text-[10px] text-slate-500 truncate max-w-xs">
-                        {(purchase.items || []).map(i => `${i.quantity}x ${i.productName}`).join(', ')}
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          purchase.paymentStatus === 'PAID'
-                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                            : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        }`}
-                      >
-                        {purchase.paymentStatus}
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4 text-right font-mono font-bold text-white text-sm">
-                      {formatCurrency(purchase.totalAmount, settings.currencySymbol)}
-                    </td>
+      {/* Table */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+        {purchases.length === 0 ? (
+          <div className="py-12 text-center text-slate-500">
+            <Truck className="w-8 h-8 mx-auto mb-2 opacity-40" />
+            <p className="text-xs">
+              No supplier purchases found for {periodLabel.toLowerCase()}.
+            </p>
+            <p className="text-[11px] text-slate-600 mt-1">
+              Try switching to Week, Month, or Custom date range.
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
+                    <th className="py-3 px-4 font-semibold">Date</th>
+                    <th className="py-3 px-4 font-semibold">Supplier</th>
+                    <th className="py-3 px-4 font-semibold">Invoice #</th>
+                    <th className="py-3 px-4 font-semibold">Items</th>
+                    <th className="py-3 px-4 font-semibold">Payment</th>
+                    <th className="py-3 px-4 text-right font-semibold">Total</th>
                     {canRecordPurchase && (
-                      <td className="py-3.5 px-4 text-right space-x-1.5">
-                        <button
-                          onClick={() => openEditPurchase(purchase)}
-                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition"
-                        >
-                          <Pencil className="w-3 h-3 inline mr-1" />
-                          Edit
-                        </button>
-                      </td>
+                      <th className="py-3 px-4 text-right font-semibold">Actions</th>
                     )}
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {visiblePurchases.map(purchase => (
+                    <tr key={purchase.id} className="hover:bg-slate-850/60 transition">
+                      <td className="py-3.5 px-4 text-slate-400 font-mono">
+                        {formatDateTime(purchase.createdAt)}
+                      </td>
+                      <td className="py-3.5 px-4 font-bold text-white">
+                        {purchase.supplierName}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-slate-400">
+                        {purchase.invoiceNumber || '—'}
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-300">
+                        <div>{(purchase.items || []).length} items</div>
+                        <div className="text-[10px] text-slate-500 truncate max-w-xs">
+                          {(purchase.items || [])
+                            .map(i => `${i.quantity}x ${i.productName}`)
+                            .join(', ')}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            purchase.paymentStatus === 'PAID'
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                          }`}
+                        >
+                          {purchase.paymentStatus}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4 text-right font-mono font-bold text-white text-sm">
+                        {formatCurrency(purchase.totalAmount, settings.currencySymbol)}
+                      </td>
+                      {canRecordPurchase && (
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            onClick={() => openEditPurchase(purchase)}
+                            className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition inline-flex items-center gap-1"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
-        {/* Pagination Footer */}
-        {purchases.length > PAGE_SIZE && (
-          <div className="px-5 py-3 border-t border-slate-800/60 bg-slate-950/30 flex items-center justify-between gap-3">
-            <div className="text-[11px] text-slate-500">
-              Showing{' '}
-              <span className="text-slate-300 font-semibold">
-                {Math.min(visibleCount, purchases.length)}
-              </span>{' '}
-              of{' '}
-              <span className="text-slate-300 font-semibold">{purchases.length}</span>{' '}
-              purchase orders
-            </div>
-            <div className="flex items-center gap-2">
-              {visibleCount > PAGE_SIZE && (
-                <button
-                  onClick={handleSeeLess}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
-                >
-                  Show Less
-                </button>
-              )}
-              {hasMore && (
-                <button
-                  onClick={handleSeeMore}
-                  disabled={isLoadingMore}
-                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-xs font-semibold shadow transition disabled:opacity-60 disabled:cursor-wait"
-                >
-                  {isLoadingMore ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Loading...</span>
-                    </>
-                  ) : (
-                    <>
-                      <ChevronDown className="w-3.5 h-3.5" />
-                      <span>
-                        See More ({Math.min(PAGE_SIZE, remaining)} of {remaining})
-                      </span>
-                    </>
+            {purchases.length > PAGE_SIZE && (
+              <div className="p-3 bg-slate-950/40 border-t border-slate-800/80 space-y-2">
+                <div className="text-[10px] text-slate-500 text-center">
+                  Showing{' '}
+                  <span className="text-slate-300 font-semibold">
+                    {Math.min(visibleCount, purchases.length)}
+                  </span>{' '}
+                  of{' '}
+                  <span className="text-slate-300 font-semibold">{purchases.length}</span>{' '}
+                  purchase orders
+                </div>
+                <div className="flex items-center gap-2 justify-end">
+                  {visibleCount > PAGE_SIZE && (
+                    <button
+                      onClick={handleSeeLess}
+                      className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-slate-300 text-[11px] font-semibold transition"
+                    >
+                      Show Less
+                    </button>
                   )}
-                </button>
-              )}
-            </div>
-          </div>
+                  {hasMore && (
+                    <button
+                      onClick={handleSeeMore}
+                      disabled={isLoadingMore}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-[11px] font-semibold shadow transition disabled:opacity-60 disabled:cursor-wait"
+                    >
+                      {isLoadingMore ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Loading...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="w-3.5 h-3.5" />
+                          <span>See More ({Math.min(PAGE_SIZE, remaining)})</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
