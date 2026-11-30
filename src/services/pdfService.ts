@@ -1336,3 +1336,201 @@ export async function downloadPurchasesPdf(params: {
   const safeShop = shopName.toLowerCase().replace(/\s+/g, '_');
   return saveAndOpenPdf(doc, `Purchases_${safeShop}_${safePeriod}_${toEATYMD()}.pdf`);
 }
+
+// ============================================================================
+// 9. OPERATING EXPENSES REPORT PDF
+// ============================================================================
+export async function downloadExpensesPdf(params: {
+  expenses: {
+    id: string;
+    title: string;
+    category: string;
+    categoryLabel: string;
+    amount: number;
+    paymentMethod: string;
+    reference?: string;
+    notes?: string;
+    createdAt: string;
+    createdByName: string;
+  }[];
+  periodLabel: string;
+  startDate?: string;
+  endDate?: string;
+  searchQuery?: string;
+  categoryFilterLabel?: string;
+  topCategoryLabel: string;
+  settings: BusinessSettings;
+}): Promise<SaveDocumentResult> {
+  const {
+    expenses,
+    periodLabel,
+    startDate,
+    endDate,
+    searchQuery,
+    categoryFilterLabel,
+    topCategoryLabel,
+    settings,
+  } = params;
+
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const sym = settings.currencySymbol || 'TSh';
+
+  // ---- Totals & category breakdown ----
+  const totalSpent = expenses.reduce((s, e) => s + (e.amount || 0), 0);
+
+  const byCategory: Record<string, { label: string; total: number; count: number }> = {};
+  expenses.forEach(e => {
+    if (!byCategory[e.category]) {
+      byCategory[e.category] = { label: e.categoryLabel, total: 0, count: 0 };
+    }
+    byCategory[e.category].total += e.amount || 0;
+    byCategory[e.category].count += 1;
+  });
+  const categoryRows = Object.values(byCategory).sort((a, b) => b.total - a.total);
+
+  // ---- Filter context line ----
+  const filterBits: string[] = [];
+  if (startDate || endDate) {
+    filterBits.push(`Range: ${startDate || 'Beginning'} → ${endDate || 'Present'}`);
+  }
+  if (searchQuery) filterBits.push(`Search: "${searchQuery}"`);
+  if (categoryFilterLabel && categoryFilterLabel !== 'All Categories') {
+    filterBits.push(`Category: ${categoryFilterLabel}`);
+  }
+
+  // ---- Header ----
+  let y = drawDocumentHeader(
+    doc,
+    settings.businessName || 'Diocres POS',
+    'Operating Expenses Report',
+    [
+      `Period: ${periodLabel}`,
+      filterBits.length > 0 ? filterBits.join(' • ') : 'No extra filters',
+      `Generated: ${formatDateTime(new Date().toISOString())} EAT`,
+    ],
+    [185, 28, 28]
+  );
+
+  // ---- KPI cards ----
+  y = drawKpiRow(doc, y, [
+    {
+      label: 'Total Spend',
+      value: formatCurrency(totalSpent, sym),
+      bgRgb: [254, 242, 242],
+      borderRgb: [252, 165, 165],
+      valueRgb: [185, 28, 28],
+    },
+    {
+      label: 'Transactions',
+      value: String(expenses.length),
+      bgRgb: [239, 246, 255],
+      borderRgb: [147, 197, 253],
+      valueRgb: [30, 64, 175],
+    },
+    {
+      label: 'Top Category',
+      value: topCategoryLabel || 'No data',
+      bgRgb: [243, 232, 255],
+      borderRgb: [216, 180, 254],
+      valueRgb: [126, 34, 206],
+    },
+  ]);
+
+  // ---- Category breakdown (only when 2+ categories) ----
+  if (categoryRows.length > 1) {
+    const pageHeight = doc.internal.pageSize.getHeight();
+    if (y > pageHeight - 40) {
+      doc.addPage();
+      y = 18;
+    }
+
+    doc.setFillColor(239, 246, 255);
+    doc.rect(14, y, doc.internal.pageSize.getWidth() - 28, 7.5, 'F');
+    doc.setFillColor(37, 99, 235);
+    doc.rect(14, y, 2.2, 7.5, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(30, 41, 59);
+    doc.text('Spend by Category', 19, y + 5.2);
+    y += 9.5;
+
+    autoTable(doc, {
+      startY: y,
+      margin: { left: 14, right: 14, bottom: 18 },
+      head: [['Category', 'Transactions', 'Total', '% of Spend']],
+      body: categoryRows.map(r => [
+        r.label,
+        String(r.count),
+        formatCurrency(r.total, sym),
+        totalSpent > 0 ? `${((r.total / totalSpent) * 100).toFixed(1)}%` : '0%',
+      ]),
+      styles: { fontSize: 8.5, cellPadding: 2.3, textColor: [15, 23, 42] },
+      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
+      columnStyles: {
+        1: { halign: 'right' },
+        2: { halign: 'right', fontStyle: 'bold', textColor: [185, 28, 28] },
+        3: { halign: 'right', textColor: [100, 116, 139] },
+      },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+    });
+
+    y = getLastAutoTableY(doc, y + 25) + 7;
+  }
+
+  // ---- Transactions table ----
+  const pageHeight2 = doc.internal.pageSize.getHeight();
+  if (y > pageHeight2 - 40) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFillColor(239, 246, 255);
+  doc.rect(14, y, doc.internal.pageSize.getWidth() - 28, 7.5, 'F');
+  doc.setFillColor(37, 99, 235);
+  doc.rect(14, y, 2.2, 7.5, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(30, 41, 59);
+  doc.text('Transactions', 19, y + 5.2);
+  y += 9.5;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: 14, right: 14, bottom: 18 },
+    head: [['Date', 'Title', 'Category', 'Payment', 'Reference', 'Recorded By', 'Amount']],
+    body:
+      expenses.length > 0
+        ? expenses.map(e => [
+            formatDateTime(e.createdAt),
+            e.title,
+            e.categoryLabel,
+            e.paymentMethod,
+            e.reference || '-',
+            e.createdByName,
+            formatCurrency(e.amount, sym),
+          ])
+        : [['No expenses match the selected filters.', '', '', '', '', '', '']],
+    styles: { fontSize: 8, cellPadding: 2.3, textColor: [15, 23, 42] },
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
+    columnStyles: {
+      0: { cellWidth: 32 },
+      1: { cellWidth: 'auto', fontStyle: 'bold' },
+      2: { cellWidth: 34 },
+      3: { cellWidth: 24, halign: 'center' },
+      4: { cellWidth: 28 },
+      5: { cellWidth: 28 },
+      6: { cellWidth: 28, halign: 'right', fontStyle: 'bold', textColor: [185, 28, 28] },
+    },
+    alternateRowStyles: { fillColor: [254, 242, 242] },
+  });
+
+  addPageFooters(
+    doc,
+    `${settings.businessName || 'Diocres POS'} - Expenses Report | ${settings.phone || ''}`
+  );
+
+  return saveAndOpenPdf(
+    doc,
+    `Expenses_Report_${periodLabel.replace(/\s+/g, '_')}_${toEATYMD()}.pdf`
+  );
+}
