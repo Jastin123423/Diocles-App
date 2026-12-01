@@ -18,6 +18,7 @@ import {
   Bell,
   DollarSign,
   Shield,
+  FolderKanban,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { NotificationService } from '../../services/notificationService';
@@ -67,15 +68,16 @@ export const Sidebar: React.FC = () => {
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'new_sale', label: 'New Sale (POS)', icon: ShoppingCart },
     { id: 'products', label: 'Products', icon: Package, badge: lowStockCount > 0 ? lowStockCount : undefined },
-    
+
     // Purchases - always show (sellers can always view/record stock-in)
     { id: 'purchases', label: 'Purchases & Stock In', icon: Truck },
-    
+
     { id: 'my_sales', label: 'My Sales', icon: History },
     { id: 'debts', label: 'Madeni (Debts)', icon: FileText, badge: overdueDebtsCount > 0 ? `${overdueDebtsCount} Overdue` : debts.filter(d => d.status !== 'PAID').length || undefined, badgeColor: overdueDebtsCount > 0 ? 'red' : 'amber' },
+    { id: 'projects', label: 'Projects & Broadcast', icon: FolderKanban },
     { id: 'notifications', label: 'Taarifa & Vikumbusho', icon: Bell, badge: unreadNotifsCount > 0 ? unreadNotifsCount : undefined, badgeColor: 'red' },
     { id: 'receipts', label: 'Receipts', icon: Receipt },
-    
+
     // Permission-gated items
     { id: 'sales', label: 'Sales History', icon: History, requiresAnyPermission: ['canEditSales', 'canDeleteSales'] },
     { id: 'inventory', label: 'Inventory Management', icon: Boxes, requiresPermission: 'canManageInventory' },
@@ -83,7 +85,7 @@ export const Sidebar: React.FC = () => {
     { id: 'reports', label: 'Reports', icon: BarChart3, requiresPermission: 'canViewReports' },
     { id: 'shops', label: 'Shops & Units', icon: Store, requiresPermission: 'canManageShops' },
     { id: 'sellers', label: 'Sellers', icon: Users, requiresPermission: 'canManageSellers' },
-    
+
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
@@ -93,6 +95,7 @@ export const Sidebar: React.FC = () => {
     { id: 'shops', label: 'Shops & Units', icon: Store, badge: (dbState.shops || []).length },
     { id: 'sales', label: 'Sales History', icon: History },
     { id: 'debts', label: 'Debt Management (Madeni)', icon: FileText, badge: overdueDebtsCount > 0 ? `${overdueDebtsCount} Overdue` : undefined, badgeColor: 'red' },
+    { id: 'projects', label: 'Projects & Broadcast', icon: FolderKanban },
     { id: 'notifications', label: 'Notification Center', icon: Bell, badge: unreadNotifsCount > 0 ? unreadNotifsCount : undefined, badgeColor: 'red' },
     { id: 'products', label: 'Products & Categories', icon: Package },
     { id: 'inventory', label: 'Inventory', icon: Boxes, badge: lowStockCount > 0 ? `${lowStockCount} Low` : undefined },
