@@ -1,14 +1,20 @@
 // functions/api/send-bulk-sms.ts
 // POST /api/send-bulk-sms
 // Body: { projectId, sender, body }
+// - Verifies authenticated caller
 // - Loads project + contacts from D1
 // - Replaces {name} per recipient
-// - Sends via Beem, 1s delay between sends
-// - Returns { success, stats, results }
+// - Sends via Beem using server-side env secrets, 1s delay between sends
+// - Returns { success, stats, status, results }
 
-import type { PagesFunction } from '@cloudflare/workers-types';
 import {
-  json, optionsResponse, normalizePhone, isValidPhone,
+  D1Database,
+  PagesHandler,
+  json,
+  optionsResponse,
+  normalizePhone,
+  isValidPhone,
+  requireAuth,
 } from './_helpers';
 
 type Env = {
@@ -20,7 +26,7 @@ type Env = {
 const VALID_SENDERS = ['DIOCLES L', 'P HARDWARE', 'GOBA STNARY'];
 const BEEM_ENDPOINT = 'https://apisms.beem.africa/v1/send';
 
-export const onRequestOptions: PagesFunction = async () => optionsResponse();
+export const onRequestOptions: PagesHandler = async () => optionsResponse();
 
 const toBase64 = (v: string) => btoa(v);
 
@@ -55,15 +61,30 @@ async function sendOne(params: {
     try { parsed = JSON.parse(raw); } catch { parsed = { raw }; }
     return {
       ok: res.ok && !parsed?.error,
-      error: !res.ok ? parsed?.message || parsed?.error_description || raw : undefined,
+      error: !res.ok ? parsed?.message || parsed?.error_description || 'SMS gateway rejected request' : undefined,
     };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Network error' };
   }
 }
 
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
+    const apiKey = env.BEEM_API_KEY?.trim();
+    const secretKey = env.BEEM_SECRET_KEY?.trim();
+    if (!apiKey || !secretKey) {
+      return json(
+        {
+          success: false,
+          error: 'SMS gateway is not configured on the server. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
+        },
+        500
+      );
+    }
+
     const body: any = await request.json().catch(() => null);
     if (!body) return json({ success: false, error: 'No data provided' }, 400);
 
@@ -76,15 +97,16 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       return json({ success: false, error: `Sender "${sender}" not allowed` }, 400);
     }
     if (!template) return json({ success: false, error: 'Message body is empty' }, 400);
+    if (template.length > 1000) {
+      return json({ success: false, error: 'Message body exceeds maximum allowed length' }, 400);
+    }
 
-    // Load project
     const project = await env.DB
       .prepare(`SELECT id, name FROM projects WHERE id = ?`)
       .bind(projectId)
       .first<any>();
     if (!project) return json({ success: false, error: 'Project not found' }, 404);
 
-    // Load contacts
     const { results: contacts } = await env.DB
       .prepare(`SELECT id, name, phone FROM project_contacts WHERE project_id = ? ORDER BY created_at ASC`)
       .bind(projectId)
@@ -94,15 +116,11 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       return json({ success: false, error: 'Project has no contacts' }, 400);
     }
 
-    const apiKey = env.BEEM_API_KEY || '4594d67f9df36874';
-    const secretKey =
-      env.BEEM_SECRET_KEY ||
-      'YzRmMjU0OTlhZmFlNTdkODI2ZDAyNWY1YmJkMWYyMWNmZDQ0MDllZGI5MTg2YzE1ZTg5YmE4YTI4NmI1ZTY2Mw==';
-
     const results: Array<{
       contactId: string;
       name: string;
       phone: string;
+      success: boolean;
       ok: boolean;
       error?: string;
     }> = [];
@@ -119,6 +137,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
           contactId: c.id,
           name: c.name,
           phone: c.phone,
+          success: false,
           ok: false,
           error: 'Invalid phone',
         });
@@ -126,7 +145,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         continue;
       }
 
-      // Replace {name} placeholder (case-insensitive) with first name
       const firstName = String(c.name || '').trim().split(' ')[0] || '';
       const personalized = template.replace(/\{name\}/gi, firstName);
 
@@ -142,6 +160,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
         contactId: c.id,
         name: c.name,
         phone,
+        success: r.ok,
         ok: r.ok,
         error: r.error,
       });
@@ -149,7 +168,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       if (r.ok) sentCount++;
       else failedCount++;
 
-      // 1s delay between sends (skip after last)
       if (i < contacts.length - 1) await delay(1000);
     }
 
@@ -169,6 +187,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     });
   } catch (err: any) {
     console.error('POST /api/send-bulk-sms error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to dispatch bulk SMS.' }, 500);
   }
 };

@@ -360,11 +360,11 @@ export class ProductService {
    * Toggle Product Active/Inactive status.
    * Admin or Seller with canEditProducts permission.
    */
-  public static toggleProductStatus(
+  public static async toggleProductStatus(
     id: string,
     newStatus: ProductStatus,
     currentUser: User
-  ): { success: boolean; error?: string } {
+  ): Promise<{ success: boolean; error?: string }> {
     // FIX: Allow Admin OR Seller with canEditProducts permission
     if (currentUser.role !== 'ADMIN' && !currentUser.permissions?.canEditProducts) {
       return { success: false, error: 'Permission Denied: You do not have permission to change product status.' };

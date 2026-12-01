@@ -19,6 +19,7 @@ export interface SellerPermissions {
   canManageSellers?: boolean;     // Manage other sellers
   canRecordPurchases?: boolean;   // Record purchases
   canViewPurchases?: boolean;     // View purchases
+  canManageProjects?: boolean;    // Access Projects & Broadcast SMS
 }
 
 export interface User {
@@ -170,6 +171,7 @@ export interface SaleEditRequest {
     costOfGoods: number;
     amountReceived: number;
     change: number;
+    paymentMethod?: PaymentMethod;
   };
   newValues: {
     items: SaleItem[];
@@ -179,6 +181,7 @@ export interface SaleEditRequest {
     costOfGoods: number;
     amountReceived: number;
     change: number;
+    paymentMethod?: PaymentMethod;
   };
   reason: string;
   status: SaleEditRequestStatus;
@@ -324,6 +327,8 @@ export type SyncOperation =
   | 'DELETE_SHOP'
   | 'CREATE_SALE_EDIT_REQUEST'
   | 'REVIEW_SALE_EDIT_REQUEST'
+  | 'CREATE_CATEGORY'
+  | 'UPDATE_CATEGORY'
   | 'CREATE_DEBT'
   | 'UPDATE_DEBT'
   | 'DELETE_DEBT';
@@ -415,6 +420,9 @@ export interface DebtRecord {
   createdByUserId: string;
   createdByName: string;
   shopId?: string; // Optional context tag
+  preferredSender?: BeemSender | string;
+  reminders?: DebtReminderLog[];
+  lastReminderSentAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -479,4 +487,82 @@ export interface AppNotification {
   relatedEntityType?: 'DEBT' | 'PRODUCT' | 'SHOP' | 'SALE' | 'SALE_EDIT_REQUEST';
   createdAt: string;
   readByUserIds: string[]; // List of user IDs who marked this notification as read
+}
+
+// ==========================================
+// 3. BEEM SMS & PROJECTS / BROADCAST DOMAIN
+// ==========================================
+export const BEEM_SENDERS = ['DIOCLES L', 'P HARDWARE', 'GOBA STNARY'] as const;
+export type BeemSender = (typeof BEEM_SENDERS)[number];
+
+export const PROJECT_COLORS = ['emerald', 'blue', 'amber', 'violet', 'rose', 'cyan'] as const;
+export type ProjectColor = (typeof PROJECT_COLORS)[number];
+
+export interface DebtReminderLog {
+  id: string;
+  sentAt: string;
+  sender: BeemSender | string;
+  phone: string;
+  message: string;
+  success: boolean;
+  error?: string;
+  sentBy: string;
+}
+
+export interface ProjectContact {
+  id: string;
+  name: string;
+  phone: string;
+  notes?: string;
+  createdAt: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description?: string;
+  color: ProjectColor;
+  contacts: ProjectContact[];
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+}
+
+export interface MessageTemplate {
+  id: string;
+  title: string;
+  body: string;
+  sender: BeemSender;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+}
+
+export type ScheduledMessageStatus = 'SCHEDULED' | 'SENT' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
+
+export interface ScheduledMessageResult {
+  contactId: string;
+  name: string;
+  phone: string;
+  success: boolean;
+  ok?: boolean;
+  error?: string;
+}
+
+export interface ScheduledMessage {
+  id: string;
+  projectId: string;
+  projectName: string;
+  sender: BeemSender;
+  body: string;
+  scheduledAt: string;
+  status: ScheduledMessageStatus;
+  stats: {
+    total: number;
+    sent: number;
+    failed: number;
+  };
+  results?: ScheduledMessageResult[];
+  createdAt: string;
+  createdBy?: string;
 }

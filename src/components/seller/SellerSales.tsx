@@ -3,61 +3,67 @@ import {
   Search,
   Receipt,
   Calendar,
-  Filter,
   Eye,
   Pencil,
   X,
   CheckCircle,
+  ChevronDown,
+  DollarSign,
+  Smartphone,
+  CreditCard,
+  Landmark,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { SalesService, CartItemInput } from '../../services/salesService';
-import { Sale } from '../../types';
-import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import { Sale, PaymentMethod } from '../../types';
+import {
+  formatCurrency,
+  formatDateTime,
+  toEATYMD,
+  getEATDateOffsetYMD,
+  getEATMonthStartYMD,
+} from '../../utils/formatters';
 
-type DatePreset = 'TODAY' | 'WEEK' | 'MONTH' | 'CUSTOM';
+type DatePreset = 'TODAY' | 'YESTERDAY' | 'WEEK' | 'MONTH' | 'CUSTOM';
+const PAGE_SIZE = 50;
 
 export const SellerSales: React.FC = () => {
   const { currentUser, showReceipt, dbState, addToast } = useApp();
   const [searchQuery, setSearchQuery] = useState('');
   const [datePreset, setDatePreset] = useState<DatePreset>('TODAY');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
+  const [startDate, setStartDate] = useState<string>(() => toEATYMD());
+  const [endDate, setEndDate] = useState<string>(() => toEATYMD());
   const [paymentFilter, setPaymentFilter] = useState('ALL');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   // Edit Request Modal
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [editItems, setEditItems] = useState<CartItemInput[]>([]);
+  const [editPaymentMethod, setEditPaymentMethod] = useState<PaymentMethod>('CASH');
   const [editReason, setEditReason] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Track pending edit requests
   const [submittedSaleIds, setSubmittedSaleIds] = useState<Set<string>>(new Set());
 
-  // ---------- Date helpers ----------
-  const toYMD = (d: Date): string => {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
-
+  // ---------- Date helpers (East Africa Time, UTC+3) ----------
   const computePresetRange = (
     preset: DatePreset
   ): { start: string; end: string } | null => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayStr = toEATYMD();
 
     if (preset === 'TODAY') {
-      return { start: toYMD(today), end: toYMD(today) };
+      return { start: todayStr, end: todayStr };
+    }
+    if (preset === 'YESTERDAY') {
+      const yesterdayStr = getEATDateOffsetYMD(-1);
+      return { start: yesterdayStr, end: yesterdayStr };
     }
     if (preset === 'WEEK') {
-      const start = new Date(today);
-      start.setDate(start.getDate() - 6); // last 7 days rolling
-      return { start: toYMD(start), end: toYMD(today) };
+      return { start: getEATDateOffsetYMD(-6), end: todayStr };
     }
     if (preset === 'MONTH') {
-      const start = new Date(today.getFullYear(), today.getMonth(), 1);
-      return { start: toYMD(start), end: toYMD(today) };
+      return { start: getEATMonthStartYMD(), end: todayStr };
     }
     return null; // CUSTOM
   };
@@ -73,18 +79,18 @@ export const SellerSales: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [datePreset]);
 
-  if (!currentUser) return null;
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [searchQuery, paymentFilter, startDate, endDate]);
 
-  const settings = dbState.settings;
-  const products = dbState.products || [];
-
-  // Pending edit requests
+  // Pending edit requests (kept above early return to satisfy Rules of Hooks)
   const pendingRequests = useMemo(() => {
+    if (!currentUser) return [];
     const requests = dbState.saleEditRequests || [];
     return requests.filter(
       r => r.requestedByUserId === currentUser.id && r.status === 'PENDING'
     );
-  }, [dbState.saleEditRequests, currentUser.id]);
+  }, [dbState.saleEditRequests, currentUser]);
 
   const pendingSaleIds = useMemo(() => {
     const ids = new Set(submittedSaleIds);
@@ -93,17 +99,32 @@ export const SellerSales: React.FC = () => {
   }, [submittedSaleIds, pendingRequests]);
 
   // Query sales
-  const sales = SalesService.getSales(
-    {
-      search: searchQuery,
-      startDate: startDate || undefined,
-      endDate: endDate || undefined,
-      paymentMethod: paymentFilter === 'ALL' ? undefined : (paymentFilter as any),
-    },
-    currentUser
+  const sales = useMemo(() => {
+    if (!currentUser) return [];
+    return SalesService.getSales(
+      {
+        search: searchQuery,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        paymentMethod: paymentFilter === 'ALL' ? undefined : (paymentFilter as any),
+      },
+      currentUser
+    );
+  }, [dbState.sales, searchQuery, startDate, endDate, paymentFilter, currentUser]);
+
+  const totalVolume = useMemo(
+    () => sales.reduce((sum, s) => sum + s.total, 0),
+    [sales]
   );
 
-  const totalVolume = sales.reduce((sum, s) => sum + s.total, 0);
+  const visibleSales = useMemo(() => sales.slice(0, visibleCount), [sales, visibleCount]);
+  const hasMoreSales = sales.length > visibleCount;
+  const remainingSales = sales.length - visibleCount;
+
+  if (!currentUser) return null;
+
+  const settings = dbState.settings;
+  const products = dbState.products || [];
 
   // Open edit request modal
   const openEditRequest = (sale: Sale) => {
@@ -116,6 +137,7 @@ export const SellerSales: React.FC = () => {
         discount: item.discount || 0,
       }))
     );
+    setEditPaymentMethod(sale.paymentMethod || 'CASH');
     setEditReason('');
   };
 
@@ -138,7 +160,8 @@ export const SellerSales: React.FC = () => {
       editingSale.id,
       editItems,
       editReason,
-      currentUser
+      currentUser,
+      editPaymentMethod
     );
 
     setIsSubmitting(false);
@@ -171,6 +194,8 @@ export const SellerSales: React.FC = () => {
     switch (datePreset) {
       case 'TODAY':
         return 'Today';
+      case 'YESTERDAY':
+        return 'Yesterday';
       case 'WEEK':
         return 'Last 7 Days';
       case 'MONTH':
@@ -195,6 +220,12 @@ export const SellerSales: React.FC = () => {
       label: 'Today',
       activeClass: 'bg-blue-600 border-blue-500 text-white shadow-md shadow-blue-500/30',
       idleClass: 'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20',
+    },
+    {
+      id: 'YESTERDAY',
+      label: 'Yesterday',
+      activeClass: 'bg-cyan-600 border-cyan-500 text-white shadow-md shadow-cyan-500/30',
+      idleClass: 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20',
     },
     {
       id: 'WEEK',
@@ -367,7 +398,7 @@ export const SellerSales: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                sales.map(sale => {
+                visibleSales.map(sale => {
                   const isVoided = sale.status === 'VOIDED';
                   const hasPendingRequest = pendingSaleIds.has(sale.id);
 
@@ -447,6 +478,33 @@ export const SellerSales: React.FC = () => {
             </tbody>
           </table>
         </div>
+        {sales.length > PAGE_SIZE && (
+          <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/40 flex items-center justify-between text-xs">
+            <span className="text-slate-400">
+              Showing <strong className="text-white">{visibleSales.length}</strong> of{' '}
+              <strong className="text-white">{sales.length}</strong> transactions
+            </span>
+            <div className="flex items-center gap-2">
+              {visibleCount > PAGE_SIZE && (
+                <button
+                  onClick={() => setVisibleCount(PAGE_SIZE)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition"
+                >
+                  Show Less
+                </button>
+              )}
+              {hasMoreSales && (
+                <button
+                  onClick={() => setVisibleCount(prev => prev + PAGE_SIZE)}
+                  className="flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold transition"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  <span>Show More ({Math.min(PAGE_SIZE, remainingSales)} of {remainingSales})</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Edit Request Modal */}
@@ -475,15 +533,55 @@ export const SellerSales: React.FC = () => {
 
             <div className="space-y-3 mb-4">
               <div>
-                <label className="block text-slate-300 font-medium mb-1">
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-slate-300 font-medium text-xs">
+                    Payment Method
+                  </label>
+                  {editPaymentMethod !== editingSale.paymentMethod && (
+                    <span className="text-[10px] font-semibold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full">
+                      {editingSale.paymentMethod.replace('_', ' ')} →{' '}
+                      {editPaymentMethod.replace('_', ' ')}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {[
+                    { id: 'CASH' as PaymentMethod, label: 'Cash', icon: DollarSign },
+                    { id: 'MOBILE_MONEY' as PaymentMethod, label: 'Phone / M-Pesa', icon: Smartphone },
+                    { id: 'CARD' as PaymentMethod, label: 'Card', icon: CreditCard },
+                    { id: 'BANK' as PaymentMethod, label: 'Bank', icon: Landmark },
+                  ].map(m => {
+                    const Icon = m.icon;
+                    const active = editPaymentMethod === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setEditPaymentMethod(m.id)}
+                        className={`flex flex-col items-center justify-center py-2 px-2 rounded-lg text-[11px] font-semibold border transition active:scale-95 ${
+                          active
+                            ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 mb-1" />
+                        <span className="truncate max-w-full">{m.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-medium text-xs mb-1">
                   Sababu ya Marekebisho *
                 </label>
                 <input
                   type="text"
                   value={editReason}
                   onChange={e => setEditReason(e.target.value)}
-                  placeholder="Mfano: Kiasi kimewekwa vibaya, mteja amerudisha bidhaa..."
-                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white"
+                  placeholder="Mfano: Kiasi kimewekwa vibaya, kubadilisha njia ya malipo..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-xs"
                 />
               </div>
 
@@ -504,17 +602,18 @@ export const SellerSales: React.FC = () => {
                         </span>
                       </div>
                       <div className="w-20">
-                        <label className="text-[10px] text-slate-400 block">Idadi</label>
+                        <label className="text-[10px] text-slate-400 block">Qty</label>
                         <input
                           type="number"
                           min="0"
+                          step="any"
                           value={item.quantity}
                           onChange={e => {
                             const val = e.target.value;
                             const newItems = [...editItems];
                             newItems[idx] = {
                               ...newItems[idx],
-                              quantity: val === '' ? ('' as any) : parseInt(val) || 0,
+                              quantity: val === '' ? ('' as any) : parseFloat(val) || 0,
                             };
                             setEditItems(newItems);
                           }}

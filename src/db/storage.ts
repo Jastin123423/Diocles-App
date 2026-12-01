@@ -56,6 +56,8 @@ type DBListener = () => void;
 class LocalDatabase {
   private listeners: Set<DBListener> = new Set();
   private memoryCache: DatabaseState | null = null;
+  private batchDepth: number = 0;
+  private pendingNotify: boolean = false;
 
   constructor() {
     this.cleanupLegacyStorage();
@@ -212,7 +214,24 @@ class LocalDatabase {
     };
   }
 
+  public batchUpdate(fn: () => void): void {
+    this.batchDepth += 1;
+    try {
+      fn();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0 && this.pendingNotify) {
+        this.pendingNotify = false;
+        this.notify();
+      }
+    }
+  }
+
   private notify(): void {
+    if (this.batchDepth > 0) {
+      this.pendingNotify = true;
+      return;
+    }
     this.listeners.forEach(fn => {
       try {
         fn();

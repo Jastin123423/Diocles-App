@@ -1,19 +1,27 @@
 // functions/api/projects/index.ts
-// GET  /api/projects      → list all projects (with contacts)
-// POST /api/projects      → create new project
+// GET  /api/projects      -> list all projects (with contacts)
+// POST /api/projects      -> create new project
 
-import type { PagesFunction } from '@cloudflare/workers-types';
 import {
-  cors, json, optionsResponse, genId, nowIso,
-  projectRowToObj, contactRowToObj,
+  D1Database,
+  PagesHandler,
+  json,
+  optionsResponse,
+  genId,
+  nowIso,
+  projectRowToObj,
+  requireAuth,
 } from '../_helpers';
 
 type Env = { DB: D1Database };
 
-export const onRequestOptions: PagesFunction = async () => optionsResponse();
+export const onRequestOptions: PagesHandler = async () => optionsResponse();
 
-export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
+export const onRequestGet: PagesHandler<Env> = async ({ request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const { results: projectRows } = await env.DB
       .prepare(`SELECT * FROM projects ORDER BY updated_at DESC`)
       .all<any>();
@@ -33,7 +41,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
     const contactsByProject = new Map<string, any[]>();
     for (const c of contactRows || []) {
       if (!contactsByProject.has(c.project_id)) contactsByProject.set(c.project_id, []);
-      contactsByProject.get(c.project_id)!.push(contactRowToObj(c));
+      contactsByProject.get(c.project_id)!.push(c);
     }
 
     const projects = projectRows.map(p =>
@@ -43,12 +51,15 @@ export const onRequestGet: PagesFunction<Env> = async ({ env }) => {
     return json({ success: true, projects });
   } catch (err: any) {
     console.error('GET /api/projects error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to load projects.' }, 500);
   }
 };
 
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const body: any = await request.json().catch(() => null);
     if (!body) return json({ success: false, error: 'No data provided' }, 400);
 
@@ -58,7 +69,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     const VALID_COLORS = ['emerald', 'blue', 'amber', 'violet', 'rose', 'cyan'];
     const color = VALID_COLORS.includes(body.color) ? body.color : 'emerald';
     const description = body.description ? String(body.description).trim() : null;
-    const createdBy = body.createdBy ? String(body.createdBy) : null;
+    const createdBy = auth.userId;
 
     const id = genId('proj');
     const ts = nowIso();
@@ -86,6 +97,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     });
   } catch (err: any) {
     console.error('POST /api/projects error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to create project.' }, 500);
   }
 };

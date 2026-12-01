@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Boxes,
   AlertTriangle,
@@ -8,16 +8,17 @@ import {
   History,
   X,
   Search,
-  CheckCircle2,
+  FileDown,
   Calendar,
-  Printer,
   Store,
   ChevronDown,
   ChevronRight,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { InventoryService } from '../../services/inventoryService';
+import { downloadLowStockPdf, downloadStockLossPdf } from '../../services/pdfService';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
 import { Product } from '../../types';
 import { ProductThumbnail } from '../common/ProductThumbnail';
@@ -26,12 +27,14 @@ import { ProductImageViewerModal } from '../common/ProductImageViewerModal';
 const PAGE_SIZE = 10;
 
 export const AdminInventory: React.FC = () => {
-  const { currentUser, dbState, addToast, selectedShopId } = useApp();
+  const { currentUser, dbState, addToast, selectedShopId, setSelectedShopId, triggerSync } = useApp();
   const [activeTab, setActiveTabState] = useState<'stock' | 'movements' | 'losses'>('stock');
   const [searchQuery, setSearchQuery] = useState('');
   const [movementTypeFilter, setMovementTypeFilter] = useState('ALL');
   const [viewingProduct, setViewingProduct] = useState<Product | null>(null);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const hasAutoSyncedRef = useRef(false);
 
   // Collapse state per shop
   const [collapsedShops, setCollapsedShops] = useState<Set<string>>(new Set());
@@ -47,6 +50,10 @@ export const AdminInventory: React.FC = () => {
   const [lossPeriod, setLossPeriod] = useState<'today' | 'week' | 'month' | 'all'>('month');
   const [lossTypeFilter, setLossTypeFilter] = useState('ALL');
 
+  // PDF Download loading states
+  const [isDownloadingLowStockPdf, setIsDownloadingLowStockPdf] = useState(false);
+  const [isDownloadingLossPdf, setIsDownloadingLossPdf] = useState(false);
+
   // Stock Adjustment Modal
   const [isAdjustModalOpen, setIsAdjustModalOpen] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState('');
@@ -56,49 +63,135 @@ export const AdminInventory: React.FC = () => {
   const [reasonInput, setReasonInput] = useState('');
   const [modalError, setModalError] = useState('');
 
-  if (!currentUser) return null;
-  if (currentUser.role !== 'ADMIN' && !currentUser.permissions?.canManageInventory) return null;
-
   const settings = dbState.settings;
   const shops = dbState.shops || [];
-  const valuation = InventoryService.getInventoryValuation(selectedShopId, currentUser);
-  const allMovements = InventoryService.getMovementHistory(
-    {
-      shopId: selectedShopId === 'ALL' ? undefined : selectedShopId,
-      search: searchQuery,
-    },
-    currentUser
+  const allProducts = dbState.products || [];
+
+  // Auto-pull live data once if inventory is opened while local products are still empty
+  useEffect(() => {
+    if (allProducts.length === 0 && !hasAutoSyncedRef.current) {
+      hasAutoSyncedRef.current = true;
+      setIsRefreshing(true);
+      Promise.resolve(triggerSync()).finally(() => setIsRefreshing(false));
+    }
+  }, [allProducts.length, triggerSync]);
+
+  const getProductShopId = (p: Product): string =>
+    p.shopId || (p as unknown as { shop_id?: string }).shop_id || '';
+
+  // Resolve effective shop filter safely (if an admin has a stale shopId, fall back to ALL so products always display)
+  const effectiveShopId = useMemo(() => {
+    if (!selectedShopId || selectedShopId === 'ALL') return 'ALL';
+    if (shops.length > 0 && !shops.some(s => s.id === selectedShopId)) {
+      return currentUser?.role === 'ADMIN' ? 'ALL' : selectedShopId;
+    }
+    return selectedShopId;
+  }, [selectedShopId, shops, currentUser?.role]);
+
+  const valuation = useMemo(
+    () => InventoryService.getInventoryValuation(effectiveShopId, currentUser || undefined),
+    [dbState.products, effectiveShopId, currentUser]
   );
 
-  const movements = allMovements.filter(m => {
-    if (movementTypeFilter === 'ALL') return true;
-    return m.type === movementTypeFilter;
-  });
+  const allMovements = useMemo(
+    () =>
+      InventoryService.getMovementHistory(
+        {
+          shopId: effectiveShopId === 'ALL' ? undefined : effectiveShopId,
+          search: searchQuery,
+        },
+        currentUser || undefined
+      ),
+    [dbState.movements, effectiveShopId, searchQuery, currentUser]
+  );
 
-  const products = dbState.products.filter(p => {
-    const matchesShop = selectedShopId === 'ALL' || p.shopId === selectedShopId;
+  const movements = useMemo(
+    () =>
+      allMovements.filter(m => {
+        if (movementTypeFilter === 'ALL') return true;
+        return m.type === movementTypeFilter;
+      }),
+    [allMovements, movementTypeFilter]
+  );
+
+  const products = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    const matchesSearch = !q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q);
-    const matchesLowFilter = !showLowStockOnly || p.currentStock <= p.minStock;
-    return matchesShop && matchesSearch && matchesLowFilter;
-  });
+    return allProducts.filter(p => {
+      const pShopId = getProductShopId(p);
+      const matchesShop = effectiveShopId === 'ALL' || pShopId === effectiveShopId;
+      const matchesSearch =
+        !q ||
+        (p.name || '').toLowerCase().includes(q) ||
+        (p.sku || '').toLowerCase().includes(q);
+      const matchesLowFilter = !showLowStockOnly || (p.currentStock ?? 0) <= (p.minStock ?? 0);
+      return matchesShop && matchesSearch && matchesLowFilter;
+    });
+  }, [allProducts, effectiveShopId, searchQuery, showLowStockOnly]);
 
   // Group products by shop
-  const groupedByShop = shops
-    .map(shop => ({
-      shop,
-      products: products.filter(p => p.shopId === shop.id),
-    }))
-    .filter(group => group.products.length > 0);
+  const groupedByShop = useMemo(
+    () =>
+      shops
+        .map(shop => ({
+          shop,
+          products: products.filter(p => getProductShopId(p) === shop.id),
+        }))
+        .filter(group => group.products.length > 0),
+    [shops, products]
+  );
 
-  const productsWithNoShop = products.filter(
-    p => !shops.some(s => s.id === p.shopId)
+  const productsWithNoShop = useMemo(
+    () => products.filter(p => !shops.some(s => s.id === getProductShopId(p))),
+    [products, shops]
   );
 
   // Global low stock products (across all shops)
-  const allLowStockProducts = dbState.products.filter(
-    p => p.status === 'ACTIVE' && p.currentStock <= p.minStock
+  const allLowStockProducts = useMemo(
+    () =>
+      allProducts.filter(
+        p => (p.status ?? 'ACTIVE') === 'ACTIVE' && (p.currentStock ?? 0) <= (p.minStock ?? 0)
+      ),
+    [allProducts]
   );
+
+  const lossMovements = useMemo(
+    () =>
+      (dbState.movements || []).filter(m =>
+        ['DAMAGED', 'BROKEN', 'EXPIRED', 'LOST'].includes(m.type)
+      ),
+    [dbState.movements]
+  );
+
+  const filteredLosses = useMemo(() => {
+    const now = new Date();
+    return lossMovements.filter(m => {
+      const date = new Date(m.createdAt);
+
+      if (lossPeriod === 'today') {
+        if (date.toDateString() !== now.toDateString()) return false;
+      } else if (lossPeriod === 'week') {
+        const weekAgo = new Date(now.getTime() - 7 * 86400000);
+        if (date < weekAgo) return false;
+      } else if (lossPeriod === 'month') {
+        if (date.getMonth() !== now.getMonth() || date.getFullYear() !== now.getFullYear()) return false;
+      }
+
+      if (lossTypeFilter !== 'ALL' && m.type !== lossTypeFilter) return false;
+      return true;
+    });
+  }, [lossMovements, lossPeriod, lossTypeFilter]);
+
+  const totalLossValue = useMemo(
+    () => filteredLosses.reduce((sum, m) => sum + (m.costValue || 0), 0),
+    [filteredLosses]
+  );
+  const totalLossUnits = useMemo(
+    () => filteredLosses.reduce((sum, m) => sum + Math.abs(m.changeQty || 0), 0),
+    [filteredLosses]
+  );
+
+  if (!currentUser) return null;
+  if (currentUser.role !== 'ADMIN' && !currentUser.permissions?.canManageInventory) return null;
 
   const toggleShopCollapse = (shopId: string) => {
     setCollapsedShops(prev => {
@@ -138,39 +231,15 @@ export const AdminInventory: React.FC = () => {
     }));
   };
 
-  const selectedProduct = dbState.products.find(p => p.id === selectedProductId);
+  const selectedProduct = allProducts.find(p => p.id === selectedProductId);
   const inputQty = parseInt(quantityInput, 10) || 0;
-  const calculatedLossValue = selectedProduct ? (inputQty * (selectedProduct.purchasePrice || 0)) : 0;
-
-  const lossMovements = (dbState.movements || []).filter(m =>
-    ['DAMAGED', 'BROKEN', 'EXPIRED', 'LOST'].includes(m.type)
-  );
-
-  const filteredLosses = lossMovements.filter(m => {
-    const date = new Date(m.createdAt);
-    const now = new Date();
-
-    if (lossPeriod === 'today') {
-      if (date.toDateString() !== now.toDateString()) return false;
-    } else if (lossPeriod === 'week') {
-      const weekAgo = new Date(now.getTime() - 7 * 86400000);
-      if (date < weekAgo) return false;
-    } else if (lossPeriod === 'month') {
-      if (date.getMonth() !== now.getMonth() || date.getFullYear() !== now.getFullYear()) return false;
-    }
-
-    if (lossTypeFilter !== 'ALL' && m.type !== lossTypeFilter) return false;
-    return true;
-  });
-
-  const totalLossValue = filteredLosses.reduce((sum, m) => sum + (m.costValue || 0), 0);
-  const totalLossUnits = filteredLosses.reduce((sum, m) => sum + Math.abs(m.changeQty), 0);
+  const calculatedLossValue = selectedProduct ? inputQty * (selectedProduct.purchasePrice || 0) : 0;
 
   const handleAdjustStock = (e: React.FormEvent) => {
     e.preventDefault();
     setModalError('');
 
-    const targetProduct = dbState.products.find(p => p.id === selectedProductId);
+    const targetProduct = allProducts.find(p => p.id === selectedProductId);
     if (!targetProduct) {
       setModalError('Please select a valid product.');
       return;
@@ -215,300 +284,73 @@ export const AdminInventory: React.FC = () => {
   };
 
   // ==============================
-  // PRINT LOW STOCK PDF
+  // DOWNLOAD LOW STOCK PDF
   // ==============================
-  const handlePrintLowStockReport = () => {
-    const printWindow = window.open('', '_blank', 'width=1200,height=800');
-    if (!printWindow) {
-      addToast({
-        type: 'error',
-        title: 'Popup Blocked',
-        description: 'Please allow popups to print the report.',
+  const handleDownloadLowStockPdf = async () => {
+    setIsDownloadingLowStockPdf(true);
+    try {
+      const result = await downloadLowStockPdf({
+        shops,
+        lowStockProducts: allLowStockProducts,
+        settings,
       });
-      return;
+
+      addToast({
+        type: result.success ? 'success' : 'error',
+        title: result.success ? 'Low Stock PDF Downloaded' : 'PDF Download Failed',
+        description: result.success
+          ? result.openError
+            ? `Saved to ${result.path}. (${result.openError})`
+            : `Saved to ${result.path} and opened.`
+          : result.error || 'Could not generate low stock PDF.',
+      });
+    } finally {
+      setIsDownloadingLowStockPdf(false);
     }
-
-    const lowStockByShop = shops
-      .map(shop => ({
-        shop,
-        products: allLowStockProducts.filter(p => p.shopId === shop.id),
-      }))
-      .filter(g => g.products.length > 0);
-
-    const totalUnitsNeeded = allLowStockProducts.reduce(
-      (sum, p) => sum + Math.max(0, p.minStock - p.currentStock),
-      0
-    );
-
-    const estimatedRestockCost = allLowStockProducts.reduce(
-      (sum, p) => sum + Math.max(0, p.minStock - p.currentStock) * p.purchasePrice,
-      0
-    );
-
-    const printContent = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Low Stock Report - ${settings.businessName}</title>
-        <style>
-          * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { font-family: 'Segoe UI', Tahoma, sans-serif; padding: 30px; color: #1e293b; background: #fff; }
-
-          .header { text-align: center; margin-bottom: 25px; border-bottom: 3px double #f59e0b; padding-bottom: 20px; }
-          .header h1 { font-size: 26px; color: #b45309; margin-bottom: 6px; }
-          .header .company { font-size: 14px; color: #475569; }
-          .header .meta { font-size: 12px; color: #64748b; margin-top: 10px; }
-
-          .summary-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; margin-bottom: 25px; }
-          .summary-card { padding: 16px; border-radius: 10px; text-align: center; color: #fff; }
-          .summary-card.count { background: linear-gradient(135deg, #f59e0b, #d97706); }
-          .summary-card.units { background: linear-gradient(135deg, #8b5cf6, #7c3aed); }
-          .summary-card.cost { background: linear-gradient(135deg, #dc2626, #991b1b); }
-          .summary-card .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.95; }
-          .summary-card .value { font-size: 22px; font-weight: bold; margin-top: 6px; }
-
-          .shop-section { margin-bottom: 25px; page-break-inside: avoid; }
-          .shop-header {
-            display: flex; justify-content: space-between; align-items: center;
-            padding: 12px 16px; background: #1e293b; color: #fff;
-            border-radius: 8px 8px 0 0;
-          }
-          .shop-header h2 { font-size: 15px; font-weight: bold; }
-          .shop-header .shop-stats { font-size: 11px; opacity: 0.85; }
-
-          table { width: 100%; border-collapse: collapse; font-size: 11px; }
-          thead { background: #f1f5f9; color: #334155; }
-          th { padding: 10px 8px; text-align: left; font-weight: 600; border-bottom: 2px solid #cbd5e1; }
-          td { padding: 9px 8px; border-bottom: 1px solid #e2e8f0; }
-          tr:nth-child(even) { background: #f8fafc; }
-
-          .sku { font-family: 'Courier New', monospace; font-size: 10px; color: #475569; }
-          .stock-current { font-weight: bold; color: #dc2626; font-family: 'Courier New', monospace; }
-          .stock-min { color: #475569; font-family: 'Courier New', monospace; }
-          .stock-needed { font-weight: bold; color: #b45309; font-family: 'Courier New', monospace; }
-          .cost { text-align: right; font-family: 'Courier New', monospace; font-weight: bold; color: #dc2626; }
-          .product-name { font-weight: 600; color: #1e293b; }
-
-          .footer {
-            text-align: center; margin-top: 30px; padding-top: 15px;
-            border-top: 2px solid #e2e8f0; font-size: 11px; color: #94a3b8;
-          }
-
-          .badge {
-            display: inline-block; padding: 2px 7px; border-radius: 4px;
-            font-size: 9px; font-weight: bold;
-          }
-          .badge.critical { background: #fee2e2; color: #991b1b; }
-          .badge.warning { background: #fef3c7; color: #92400e; }
-
-          .empty-state {
-            text-align: center; padding: 40px; color: #64748b;
-            background: #f8fafc; border-radius: 8px;
-          }
-
-          @media print {
-            body { padding: 0; }
-            .shop-section { page-break-inside: avoid; }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <h1>📦 Low Stock & Restock Report</h1>
-          <div class="company">${settings.businessName}</div>
-          <div class="meta">
-            Generated: ${new Date().toLocaleString()}<br>
-            Report covers: <strong>All Shops Combined</strong>
-          </div>
-        </div>
-
-        <div class="summary-grid">
-          <div class="summary-card count">
-            <div class="label">Low Stock Items</div>
-            <div class="value">${allLowStockProducts.length}</div>
-          </div>
-          <div class="summary-card units">
-            <div class="label">Units To Restock</div>
-            <div class="value">${totalUnitsNeeded}</div>
-          </div>
-          <div class="summary-card cost">
-            <div class="label">Estimated Restock Cost</div>
-            <div class="value">${settings.currencySymbol} ${estimatedRestockCost.toLocaleString()}</div>
-          </div>
-        </div>
-
-        ${
-          lowStockByShop.length === 0
-            ? `<div class="empty-state">
-                <h3 style="color:#16a34a; margin-bottom:8px;">✅ All Good!</h3>
-                <p>No low stock items found across any shop.</p>
-              </div>`
-            : lowStockByShop.map(group => `
-              <div class="shop-section">
-                <div class="shop-header">
-                  <h2>🏪 ${group.shop.name}</h2>
-                  <span class="shop-stats">
-                    Code: ${group.shop.code || 'UNIT'} • ${group.products.length} ${group.products.length === 1 ? 'item' : 'items'}
-                  </span>
-                </div>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Product Name</th>
-                      <th>SKU</th>
-                      <th style="text-align:center;">Current Stock</th>
-                      <th style="text-align:center;">Min Level</th>
-                      <th style="text-align:center;">Units Needed</th>
-                      <th style="text-align:right;">Cost / Unit</th>
-                      <th style="text-align:right;">Restock Cost</th>
-                      <th style="text-align:center;">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${group.products.map(p => {
-                      const unitsNeeded = Math.max(0, p.minStock - p.currentStock);
-                      const restockCost = unitsNeeded * p.purchasePrice;
-                      const isCritical = p.currentStock <= 0;
-                      return `
-                        <tr>
-                          <td class="product-name">${p.name}</td>
-                          <td class="sku">${p.sku}</td>
-                          <td style="text-align:center;" class="stock-current">${p.currentStock} ${p.unit}</td>
-                          <td style="text-align:center;" class="stock-min">${p.minStock} ${p.unit}</td>
-                          <td style="text-align:center;" class="stock-needed">${unitsNeeded}</td>
-                          <td class="cost" style="color:#475569;">${settings.currencySymbol} ${p.purchasePrice.toLocaleString()}</td>
-                          <td class="cost">${settings.currencySymbol} ${restockCost.toLocaleString()}</td>
-                          <td style="text-align:center;">
-                            <span class="badge ${isCritical ? 'critical' : 'warning'}">
-                              ${isCritical ? 'OUT' : 'LOW'}
-                            </span>
-                          </td>
-                        </tr>
-                      `;
-                    }).join('')}
-                  </tbody>
-                </table>
-              </div>
-            `).join('')
-        }
-
-        <div class="footer">
-          ${settings.businessName} • ${settings.address || ''}<br>
-          Phone: ${settings.phone || 'N/A'} • This report was auto-generated by the Diocres Hardware system
-        </div>
-
-        <script>window.onload = function() { window.print(); }</script>
-      </body>
-      </html>
-    `;
-
-    printWindow.document.write(printContent);
-    printWindow.document.close();
-
-    addToast({
-      type: 'success',
-      title: 'Low Stock Report',
-      description: `Print dialog opened with ${allLowStockProducts.length} low stock items.`,
-    });
-  };
-
-  // Print Loss Report
-  const handlePrintLossReport = () => {
-    const printWindow = window.open('', '_blank', 'width=1200,height=800');
-    if (!printWindow) return;
-
-    const printContent = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Stock Loss Report</title>
-        <style>
-          * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { font-family: 'Segoe UI', sans-serif; padding: 30px; color: #1e293b; }
-          .header { text-align: center; margin-bottom: 25px; border-bottom: 3px double #dc2626; padding-bottom: 20px; }
-          .header h1 { font-size: 24px; color: #dc2626; }
-          .header .meta { font-size: 12px; color: #64748b; margin-top: 8px; }
-          .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; margin-bottom: 20px; }
-          .summary-card { padding: 15px; border-radius: 8px; text-align: center; color: #fff; }
-          .summary-card.total-value { background: linear-gradient(135deg, #dc2626, #991b1b); }
-          .summary-card.total-units { background: linear-gradient(135deg, #f59e0b, #d97706); }
-          .summary-card.count { background: linear-gradient(135deg, #8b5cf6, #7c3aed); }
-          .summary-card .label { font-size: 11px; text-transform: uppercase; }
-          .summary-card .value { font-size: 20px; font-weight: bold; margin-top: 5px; }
-          table { width: 100%; border-collapse: collapse; font-size: 12px; }
-          thead { background: #1e293b; color: #fff; }
-          th { padding: 10px; text-align: left; }
-          td { padding: 8px; border-bottom: 1px solid #e2e8f0; }
-          tr:nth-child(even) { background: #fef2f2; }
-          .loss-type { color: #dc2626; font-weight: bold; }
-          .footer { text-align: center; margin-top: 20px; font-size: 11px; color: #94a3b8; }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <h1>📦 Stock Loss Report</h1>
-          <div class="meta">Period: ${lossPeriod.toUpperCase()} | Generated: ${new Date().toLocaleString()}</div>
-        </div>
-        <div class="summary">
-          <div class="summary-card total-value">
-            <div class="label">Total Loss Value</div>
-            <div class="value">${settings.currencySymbol} ${totalLossValue.toLocaleString()}</div>
-          </div>
-          <div class="summary-card total-units">
-            <div class="label">Total Units Lost</div>
-            <div class="value">${totalLossUnits}</div>
-          </div>
-          <div class="summary-card count">
-            <div class="label">Loss Records</div>
-            <div class="value">${filteredLosses.length}</div>
-          </div>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Product</th>
-              <th>Type</th>
-              <th>Qty Lost</th>
-              <th>Loss Value</th>
-              <th>Reason</th>
-              <th>Recorded By</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${filteredLosses.map(m => `
-              <tr>
-                <td>${formatDateTime(m.createdAt)}</td>
-                <td><strong>${m.productName}</strong></td>
-                <td class="loss-type">${m.type}</td>
-                <td>${Math.abs(m.changeQty)}</td>
-                <td>${settings.currencySymbol} ${(m.costValue || 0).toLocaleString()}</td>
-                <td>${m.reason}</td>
-                <td>${m.userName}</td>
-              </tr>
-            `).join('') || '<tr><td colspan="7" style="text-align:center;">No loss records found</td></tr>'}
-          </tbody>
-        </table>
-        <div class="footer">${settings.businessName} - Stock Loss Report</div>
-        <script>window.onload = function() { window.print(); }</script>
-      </body>
-      </html>
-    `;
-
-    printWindow.document.write(printContent);
-    printWindow.document.close();
   };
 
   // ==============================
-  // SHARED: RENDER PRODUCT TABLE ROW
+  // DOWNLOAD STOCK LOSS PDF
+  // ==============================
+  const handleDownloadLossPdf = async () => {
+    setIsDownloadingLossPdf(true);
+    try {
+      const result = await downloadStockLossPdf({
+        losses: filteredLosses,
+        period: lossPeriod,
+        totalLossValue,
+        totalLossUnits,
+        settings,
+      });
+
+      addToast({
+        type: result.success ? 'success' : 'error',
+        title: result.success ? 'Loss Report PDF Downloaded' : 'PDF Download Failed',
+        description: result.success
+          ? result.openError
+            ? `Saved to ${result.path}. (${result.openError})`
+            : `Saved to ${result.path} and opened.`
+          : result.error || 'Could not generate stock loss PDF.',
+      });
+    } finally {
+      setIsDownloadingLossPdf(false);
+    }
+  };
+
+  // ==============================
+  // SHARED: RENDER PRODUCT TABLE ROW (PC / DESKTOP)
   // ==============================
   const renderStockRow = (p: Product) => {
-    const isLow = p.currentStock <= p.minStock;
-    const isOut = p.currentStock <= 0;
+    const stock = p.currentStock ?? 0;
+    const minStock = p.minStock ?? 0;
+    const purchasePrice = p.purchasePrice ?? 0;
+    const sellingPrice = p.sellingPrice ?? 0;
+    const isLow = stock <= minStock;
+    const isOut = stock <= 0;
 
     return (
       <tr key={p.id} className="hover:bg-slate-850/60 transition">
-        <td className="py-3 px-4 font-mono text-slate-400">{p.sku}</td>
+        <td className="py-3 px-4 font-mono text-slate-400">{p.sku || '-'}</td>
         <td className="py-3 px-4 font-semibold text-white">
           <div className="flex items-center gap-2.5">
             <ProductThumbnail product={p} size="sm" onClick={() => { setViewingProduct(p); setIsViewerOpen(true); }} />
@@ -521,13 +363,13 @@ export const AdminInventory: React.FC = () => {
             : isLow ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
             : 'bg-emerald-500/15 text-emerald-300'
           }`}>
-            {p.currentStock} {p.unit}
+            {stock} {p.unit}
           </span>
         </td>
-        <td className="py-3 px-4 text-center font-mono text-slate-400">{p.minStock} {p.unit}</td>
-        <td className="py-3 px-4 text-right font-mono text-slate-400">{formatCurrency(p.purchasePrice, settings.currencySymbol)}</td>
-        <td className="py-3 px-4 text-right font-mono text-purple-300 font-medium">{formatCurrency(p.currentStock * p.purchasePrice, settings.currencySymbol)}</td>
-        <td className="py-3 px-4 text-right font-mono text-emerald-400 font-bold">{formatCurrency(p.currentStock * p.sellingPrice, settings.currencySymbol)}</td>
+        <td className="py-3 px-4 text-center font-mono text-slate-400">{minStock} {p.unit}</td>
+        <td className="py-3 px-4 text-right font-mono text-slate-400">{formatCurrency(purchasePrice, settings.currencySymbol)}</td>
+        <td className="py-3 px-4 text-right font-mono text-purple-300 font-medium">{formatCurrency(stock * purchasePrice, settings.currencySymbol)}</td>
+        <td className="py-3 px-4 text-right font-mono text-emerald-400 font-bold">{formatCurrency(stock * sellingPrice, settings.currencySymbol)}</td>
         <td className="py-3 px-4 text-right">
           <button
             onClick={() => { setSelectedProductId(p.id); setQuantityInput('0'); setAdjustmentType('OUT'); setIsAdjustModalOpen(true); }}
@@ -545,20 +387,25 @@ export const AdminInventory: React.FC = () => {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-800">
         <div>
-          <h2 className="text-xl font-bold text-white tracking-tight">Inventory & Stock Control</h2>
+          <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight">Inventory & Stock Control</h2>
           <p className="text-xs text-slate-400 mt-0.5">
             Monitor real-time warehouse stock, track losses, and perform stock adjustments
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <button
-            onClick={handlePrintLowStockReport}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs shadow-lg transition"
+            onClick={handleDownloadLowStockPdf}
+            disabled={isDownloadingLowStockPdf}
+            className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white font-semibold text-xs shadow-lg transition disabled:opacity-50"
             title="Download PDF list of all low-stock products across every shop"
           >
-            <Printer className="w-4 h-4" />
-            <span>Low Stock Report (PDF)</span>
+            {isDownloadingLowStockPdf ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <FileDown className="w-4 h-4" />
+            )}
+            <span>{isDownloadingLowStockPdf ? 'Generating PDF...' : 'Download Low Stock PDF'}</span>
             {allLowStockProducts.length > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px] font-bold">
                 {allLowStockProducts.length}
@@ -567,14 +414,15 @@ export const AdminInventory: React.FC = () => {
           </button>
 
           <button
+            id="stock-adjust-btn"
             onClick={() => {
-              setSelectedProductId(dbState.products[0]?.id || '');
+              setSelectedProductId(products[0]?.id || allProducts[0]?.id || '');
               setQuantityInput('0');
               setAdjustmentType('OUT');
               setAdjustmentCategory('DAMAGED');
               setIsAdjustModalOpen(true);
             }}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-lg transition"
+            className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-semibold text-xs shadow-lg transition"
           >
             <ArrowUpDown className="w-4 h-4" />
             <span>Manual Stock Adjustment</span>
@@ -679,6 +527,24 @@ export const AdminInventory: React.FC = () => {
               />
             </div>
 
+            {currentUser.role === 'ADMIN' && shops.length > 0 && (
+              <select
+                value={effectiveShopId}
+                onChange={e => setSelectedShopId(e.target.value)}
+                className="bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+              >
+                <option value="ALL">All Shops ({allProducts.length})</option>
+                {shops.map(s => {
+                  const count = allProducts.filter(p => getProductShopId(p) === s.id).length;
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({count})
+                    </option>
+                  );
+                })}
+              </select>
+            )}
+
             <button
               onClick={() => setShowLowStockOnly(!showLowStockOnly)}
               className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border transition ${
@@ -701,13 +567,48 @@ export const AdminInventory: React.FC = () => {
 
           {/* Grouped by Shop */}
           {products.length === 0 ? (
-            <div className="bg-slate-900 border border-slate-800 rounded-xl py-16 text-center text-slate-500">
-              <Boxes className="w-10 h-10 mx-auto mb-2 opacity-40" />
-              <p className="text-sm">
-                {showLowStockOnly
-                  ? 'No low stock items match your search.'
-                  : 'No products match your search.'}
-              </p>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl py-16 text-center text-slate-500 space-y-3">
+              {isRefreshing ? (
+                <>
+                  <Loader2 className="w-8 h-8 mx-auto animate-spin text-blue-400" />
+                  <p className="text-sm text-slate-300">Loading live products from cloud...</p>
+                </>
+              ) : (
+                <>
+                  <Boxes className="w-10 h-10 mx-auto opacity-40" />
+                  <p className="text-sm">
+                    {allProducts.length === 0
+                      ? 'No products loaded yet.'
+                      : effectiveShopId !== 'ALL'
+                      ? 'No products found for the selected shop.'
+                      : showLowStockOnly
+                      ? 'No low stock items match your search.'
+                      : 'No products match your search.'}
+                  </p>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    {effectiveShopId !== 'ALL' && currentUser.role === 'ADMIN' && allProducts.length > 0 && (
+                      <button
+                        onClick={() => setSelectedShopId('ALL')}
+                        className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition"
+                      >
+                        Show All Shops ({allProducts.length} Products)
+                      </button>
+                    )}
+                    {allProducts.length === 0 && (
+                      <button
+                        onClick={() => {
+                          setIsRefreshing(true);
+                          Promise.resolve(triggerSync()).finally(() => setIsRefreshing(false));
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Sync Live Products</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div className="space-y-5">
@@ -803,7 +704,7 @@ export const AdminInventory: React.FC = () => {
 
                         {/* Pagination Footer */}
                         {shopProducts.length > PAGE_SIZE && (
-                          <div className="px-5 py-3 border-t border-slate-800/60 bg-slate-950/30 flex items-center justify-between gap-3">
+                          <div className="px-4 sm:px-5 py-3 border-t border-slate-800/60 bg-slate-950/30 flex flex-wrap items-center justify-between gap-3">
                             <div className="text-[11px] text-slate-500">
                               Showing{' '}
                               <span className="text-slate-300 font-semibold">
@@ -914,7 +815,7 @@ export const AdminInventory: React.FC = () => {
             </select>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto shadow-xl">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
@@ -1009,11 +910,16 @@ export const AdminInventory: React.FC = () => {
               </select>
 
               <button
-                onClick={handlePrintLossReport}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition"
+                onClick={handleDownloadLossPdf}
+                disabled={isDownloadingLossPdf}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white text-xs font-semibold transition disabled:opacity-50"
               >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Print Report</span>
+                {isDownloadingLossPdf ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileDown className="w-3.5 h-3.5" />
+                )}
+                <span>{isDownloadingLossPdf ? 'Generating PDF...' : 'Download PDF'}</span>
               </button>
             </div>
           </div>
@@ -1033,7 +939,7 @@ export const AdminInventory: React.FC = () => {
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
@@ -1101,9 +1007,9 @@ export const AdminInventory: React.FC = () => {
                   className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                 >
                   <option value="">-- Choose Product --</option>
-                  {dbState.products.map(p => (
+                  {allProducts.map(p => (
                     <option key={p.id} value={p.id}>
-                      {p.name} (Current: {p.currentStock} {p.unit})
+                      {p.name} (Current: {p.currentStock ?? 0} {p.unit})
                     </option>
                   ))}
                 </select>

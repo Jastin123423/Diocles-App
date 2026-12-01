@@ -33,8 +33,10 @@ import {
   CircleDot,
   Send,
   MessageSquare,
+  FileDown,
 } from 'lucide-react';
 import { sendDebtReminder, normalizePhone } from '../../services/beemService';
+import { downloadDebtsPdf } from '../../services/pdfService';
 
 const PAGE_SIZE = 10;
 
@@ -64,6 +66,7 @@ export const DebtManagement: React.FC = () => {
 
   // ✅ NEW: sending state per debt id
   const [sendingDebtId, setSendingDebtId] = useState<string | null>(null);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   // Form State (Create / Edit)
   const [formType, setFormType] = useState<DebtType>('WE_DEMAND');
@@ -341,6 +344,42 @@ export const DebtManagement: React.FC = () => {
       addToast({ type: 'error', title: 'Imeshindikana Kufuta', description: 'Rekodi haikupatikana.' });
     }
     setDeletingDebt(null);
+  };
+
+  // ─── Download PDF (respects current tab & filters) ───────
+  const handleDownloadPdf = async () => {
+    setDownloadingPdf(true);
+    try {
+      const result = await downloadDebtsPdf({
+        debts: filteredDebts,
+        activeTypeTab,
+        statusFilter,
+        startDate,
+        endDate,
+        settings,
+      });
+      if (result.success) {
+        addToast({
+          type: 'success',
+          title: 'PDF Imepakuliwa',
+          description: `Ripoti ya madeni (${filteredDebts.length} rekodi) imepakuliwa.`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Hitilafu ya PDF',
+          description: result.error || 'Imeshindikana kutengeneza PDF.',
+        });
+      }
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Hitilafu ya PDF',
+        description: err?.message || 'Imeshindikana kutengeneza PDF.',
+      });
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   // ─────────────────────────────────────────────────────────
@@ -665,7 +704,16 @@ export const DebtManagement: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            onClick={handleDownloadPdf}
+            disabled={downloadingPdf}
+            className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+            title="Pakua Ripoti ya Madeni (PDF)"
+          >
+            {downloadingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4 text-blue-400" />}
+            <span>Download PDF</span>
+          </button>
           <button
             onClick={() => openCreateModal('WE_DEMAND')}
             className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"

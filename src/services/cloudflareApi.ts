@@ -1,10 +1,16 @@
-// src/services/cloudflareApi.ts (COMPLETE VERSION WITH R2 CUSTOM DOMAIN)
+// src/services/cloudflareApi.ts (CONNECTED TO LIVE CLOUDFLARE D1 & R2)
 export interface CloudflareConfig {
   baseUrl: string;
   deviceId: string;
 }
 
 export class CloudflareApi {
+  /**
+   * DISCONNECTED_MODE:
+   * Set to false so the app connects to live Cloudflare D1, Workers, and R2 endpoints.
+   */
+  public static readonly DISCONNECTED_MODE = false;
+
   private static config: CloudflareConfig = {
     baseUrl: 'https://diocres.jobsreport.online',
     deviceId: '',
@@ -56,6 +62,7 @@ export class CloudflareApi {
   }
 
   private static isOnline(): boolean {
+    if (this.DISCONNECTED_MODE) return false;
     return typeof navigator !== 'undefined' && navigator.onLine;
   }
 
@@ -67,6 +74,10 @@ export class CloudflareApi {
     endpoint: string,
     options: RequestInit = {}
   ): Promise<T> {
+    if (this.DISCONNECTED_MODE) {
+      throw new Error(`DISCONNECTED: External backend requests are disabled (tried to call ${endpoint})`);
+    }
+
     if (!this.isOnline()) {
       throw new Error('OFFLINE: Cannot reach cloud endpoint');
     }
@@ -96,6 +107,7 @@ export class CloudflareApi {
   // ==========================================
   
   static async checkConnection(): Promise<boolean> {
+    if (this.DISCONNECTED_MODE) return false;
     if (!this.isOnline()) return false;
     try {
       await this.request('/health');
@@ -401,16 +413,107 @@ export class CloudflareApi {
   }
 
   // ==========================================
+  // PROJECTS & CONTACTS ENDPOINTS
+  // ==========================================
+
+  static async getProjects(): Promise<{ success: boolean; projects: any[] }> {
+    return this.request('/projects');
+  }
+
+  static async createProject(project: {
+    name: string;
+    description?: string;
+    color: string;
+    createdBy?: string;
+  }): Promise<{ success: boolean; project: any }> {
+    return this.request('/projects', {
+      method: 'POST',
+      body: JSON.stringify(project),
+    });
+  }
+
+  static async updateProject(
+    id: string,
+    patch: { name?: string; description?: string; color?: string }
+  ): Promise<{ success: boolean; project: any }> {
+    return this.request(`/projects/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  static async deleteProject(id: string): Promise<{ success: boolean }> {
+    return this.request(`/projects/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  static async addProjectContact(
+    projectId: string,
+    contact: { name: string; phone: string; notes?: string; createdBy?: string }
+  ): Promise<{ success: boolean; contact: any }> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/contacts`, {
+      method: 'POST',
+      body: JSON.stringify(contact),
+    });
+  }
+
+  static async updateProjectContact(
+    projectId: string,
+    contact: { contactId: string; name?: string; phone?: string; notes?: string }
+  ): Promise<{ success: boolean; contact: any }> {
+    return this.request(`/projects/${encodeURIComponent(projectId)}/contacts`, {
+      method: 'PUT',
+      body: JSON.stringify(contact),
+    });
+  }
+
+  static async deleteProjectContact(
+    projectId: string,
+    contactId: string
+  ): Promise<{ success: boolean }> {
+    const params = new URLSearchParams({ contactId });
+    return this.request(`/projects/${encodeURIComponent(projectId)}/contacts?${params}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ==========================================
   // R2 FILE OPERATIONS
   // ==========================================
   
-  // Upload product or seller image to R2
+  // Upload product or seller image to R2 (or local DataURL when in disconnected mode)
   static async uploadImage(
     file: File | Blob,
     type: 'product' | 'seller',
     entityId: string,
     imageOrder: number = 0
   ): Promise<{ success: boolean; key: string; url: string; size: number }> {
+    if (this.DISCONNECTED_MODE) {
+      // In disconnected mode, convert file/blob to local DataURL for pure offline persistence
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const dataUrl = (e.target?.result as string) || '';
+          resolve({
+            success: true,
+            key: `local_${type}_${entityId}_${imageOrder}`,
+            url: dataUrl,
+            size: file.size,
+          });
+        };
+        reader.onerror = () => {
+          resolve({
+            success: true,
+            key: `local_${type}_${entityId}`,
+            url: '',
+            size: file.size,
+          });
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
     if (!this.isOnline()) {
       throw new Error('OFFLINE: Cannot upload file');
     }
@@ -455,6 +558,14 @@ export class CloudflareApi {
 
   // Upload backup to R2
   static async uploadBackup(backupFile: Blob): Promise<{ success: boolean; key: string; size: number }> {
+    if (this.DISCONNECTED_MODE) {
+      return {
+        success: true,
+        key: `local_backup_${Date.now()}`,
+        size: backupFile.size,
+      };
+    }
+
     if (!this.isOnline()) {
       throw new Error('OFFLINE: Cannot upload backup');
     }
@@ -480,17 +591,20 @@ export class CloudflareApi {
 
   // Get R2 file URL (using custom domain)
   static getFileUrl(key: string): string {
+    if (this.DISCONNECTED_MODE) return key;
     return `https://m.diocres.jobsreport.online/${key}`;
   }
 
   // Delete R2 file
   static async deleteFile(key: string): Promise<{ success: boolean }> {
+    if (this.DISCONNECTED_MODE) return { success: true };
     return this.request(`/r2/files/${key}`, { method: 'DELETE' });
   }
 
   // List backups
   static async listBackups(): Promise<any[]> {
-    const result = await this.request('/r2/backups');
-    return result.backups || [];
+    if (this.DISCONNECTED_MODE) return [];
+    const result: any = await this.request('/r2/backups');
+    return result?.backups || [];
   }
 }

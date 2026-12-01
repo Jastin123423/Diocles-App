@@ -158,6 +158,7 @@ export class DebtService {
       contact?: string;
       notes?: string;
       shopId?: string;
+      preferredSender?: string;
     },
     user: User
   ): DebtRecord {
@@ -198,6 +199,7 @@ export class DebtService {
       createdByUserId: user.id,
       createdByName: user.name,
       shopId: input.shopId || undefined,
+      preferredSender: input.preferredSender || undefined,
       createdAt: now,
       updatedAt: now,
     };

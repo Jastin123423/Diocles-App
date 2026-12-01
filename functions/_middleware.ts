@@ -1,7 +1,7 @@
 // functions/_middleware.ts
 export interface Env {
-  DB: D1Database;
-  MEDIA_BUCKET: R2Bucket;
+  DB: any;
+  MEDIA_BUCKET: any;
   AUTH_SECRET: string;
 }
 

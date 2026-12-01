@@ -1,13 +1,17 @@
-// services/beemService.ts
-import { DebtRecord, DebtReminderLog, BeemSender, BEEM_SENDERS } from '../types';
+// src/services/beemService.ts
+// Client-side SMS service that proxies all SMS sends through the authenticated backend API
+// (never embeds Beem credentials in the client bundle).
+import {
+  DebtRecord,
+  DebtReminderLog,
+  BeemSender,
+  BEEM_SENDERS,
+  ScheduledMessageResult,
+  ScheduledMessageStatus,
+} from '../types';
+import { CloudflareApi } from './cloudflareApi';
 
-// ─── Config — mirror your working backend defaults ───────────
-const BEEM_API_KEY = '4594d67f9df36874';
-const BEEM_SECRET_KEY =
-  'YzRmMjU0OTlhZmFlNTdkODI2ZDAyNWY1YmJkMWYyMWNmZDQ0MDllZGI5MTg2YzE1ZTg5YmE4YTI4NmI1ZTY2Mw==';
-const BEEM_ENDPOINT = 'https://apisms.beem.africa/v1/send';
-
-// ─── Phone normalizer (same logic as your backend) ───────────
+// Phone normalizer (Tanzania 255XXXXXXXXX format)
 export const normalizePhone = (value: any): string => {
   let v = String(value || '').trim();
   v = v.replace(/[^\d+]/g, '');
@@ -22,10 +26,15 @@ export const normalizePhone = (value: any): string => {
 const isValidSender = (s?: string): s is BeemSender =>
   !!s && (BEEM_SENDERS as readonly string[]).includes(s);
 
-const toBase64 = (v: string) =>
-  typeof btoa !== 'undefined' ? btoa(v) : Buffer.from(v).toString('base64');
+function buildAuthHeaders(): Record<string, string> {
+  const token = CloudflareApi.getToken();
+  return {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
 
-// ─── Single SMS send ─────────────────────────────────────────
+// Single SMS send via backend proxy (/api/send-debt-reminder)
 export async function sendBeemSMS(params: {
   phone: string;
   message: string;
@@ -38,43 +47,90 @@ export async function sendBeemSMS(params: {
     return { success: false, error: `Sender "${params.sourceAddr}" si sahihi` };
   }
 
-  const payload = {
-    source_addr: params.sourceAddr,
-    schedule_time: '',
-    encoding: 0,
-    message: params.message,
-    recipients: [{ recipient_id: 1, dest_addr: phone }],
-  };
-
-  const auth = toBase64(`${BEEM_API_KEY}:${BEEM_SECRET_KEY}`);
-
   try {
-    const res = await fetch(BEEM_ENDPOINT, {
+    const res = await fetch(`${CloudflareApi.getBaseUrl()}/api/send-debt-reminder`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Basic ${auth}`,
-      },
-      body: JSON.stringify(payload),
+      headers: buildAuthHeaders(),
+      body: JSON.stringify({
+        phone,
+        message: params.message,
+        sender: params.sourceAddr,
+      }),
     });
 
-    const rawText = await res.text();
-    let parsed: any = null;
-    try { parsed = JSON.parse(rawText); } catch { parsed = { raw: rawText }; }
+    const parsed: any = await res.json().catch(() => null);
+
+    if (!res.ok || !parsed?.success) {
+      return {
+        success: false,
+        error: parsed?.error || `API Error: ${res.status}`,
+        data: parsed,
+      };
+    }
 
     return {
-      success: res.ok && !parsed?.error,
-      error: !res.ok
-        ? parsed?.message || parsed?.error_description || rawText
-        : undefined,
-      data: parsed,
+      success: true,
+      data: parsed?.data ?? parsed,
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Mtandao umeshindikana' };
   }
 }
 
-// ─── Build Swahili reminder message ──────────────────────────
+// Bulk SMS broadcast via backend proxy (/api/send-bulk-sms)
+export async function sendBulkSms(params: {
+  projectId: string;
+  sender: BeemSender;
+  body: string;
+}): Promise<{
+  success: boolean;
+  status?: ScheduledMessageStatus;
+  stats?: { total: number; sent: number; failed: number };
+  results?: ScheduledMessageResult[];
+  message?: string;
+  error?: string;
+}> {
+  if (!isValidSender(params.sender)) {
+    return { success: false, error: `Sender "${params.sender}" si sahihi` };
+  }
+
+  try {
+    const res = await fetch(`${CloudflareApi.getBaseUrl()}/api/send-bulk-sms`, {
+      method: 'POST',
+      headers: buildAuthHeaders(),
+      body: JSON.stringify(params),
+    });
+
+    const parsed: any = await res.json().catch(() => null);
+    if (!res.ok || !parsed?.success) {
+      return {
+        success: false,
+        error: parsed?.error || `API Error: ${res.status}`,
+      };
+    }
+
+    const mappedResults: ScheduledMessageResult[] = (parsed.results || []).map((r: any) => ({
+      contactId: r.contactId,
+      name: r.name,
+      phone: r.phone,
+      success: Boolean(r.success ?? r.ok),
+      ok: Boolean(r.ok ?? r.success),
+      error: r.error,
+    }));
+
+    return {
+      success: true,
+      status: parsed.status,
+      stats: parsed.stats,
+      results: mappedResults,
+      message: parsed.message,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Mtandao umeshindikana' };
+  }
+}
+
+// Build Swahili reminder message
 export function buildReminderMessage(debt: DebtRecord, currencySymbol = 'TSh'): string {
   const firstName = (debt.debtorName || '').trim().split(' ')[0] || 'Mteja';
   const item = debt.productDescription?.trim() || 'Bidhaa';
@@ -91,10 +147,10 @@ export function buildReminderMessage(debt: DebtRecord, currencySymbol = 'TSh'): 
   );
 }
 
-// ─── Send reminder for ONE debt record (manual click) ────────
+// Send reminder for ONE debt record (manual click)
 export async function sendDebtReminder(
   debt: DebtRecord,
-  opts: { currencySymbol?: string; senderOverride?: BeemSender } = {}
+  opts: { currencySymbol?: string; senderOverride?: BeemSender; sentById?: string } = {}
 ): Promise<{
   success: boolean;
   log?: DebtReminderLog;
@@ -135,7 +191,7 @@ export async function sendDebtReminder(
     message,
     success: res.success,
     error: res.error,
-    sentBy: '', // filled by caller
+    sentBy: opts.sentById || '',
   };
 
   return { success: res.success, log, error: res.error };

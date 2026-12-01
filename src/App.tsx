@@ -8,7 +8,7 @@ import { LoginView } from './components/auth/LoginView';
 
 // Common / Shared Independent Modules
 import { DebtManagement } from './components/debt/DebtManagement';
-import { Projects } from './components/projects/Projects';
+import { Projects } from './components/project/Projects';
 import { NotificationCenter } from './components/notifications/NotificationCenter';
 
 // Seller Views
@@ -43,9 +43,6 @@ const MainLayout: React.FC = () => {
     // Shared tabs accessible to both roles
     if (activeTab === 'debts') {
       return <DebtManagement />;
-    }
-    if (activeTab === 'projects') {
-      return <Projects />;
     }
     if (activeTab === 'notifications') {
       return <NotificationCenter />;
@@ -100,6 +97,12 @@ const MainLayout: React.FC = () => {
             return <AdminSellers />;
           }
           return <SellerDashboard />;
+        case 'projects':
+          // Only if seller has canManageProjects permission
+          if (permissions.canManageProjects) {
+            return <Projects />;
+          }
+          return <SellerDashboard />;
         case 'my_sales':
           return <SellerSales />;
         case 'receipts':
@@ -135,6 +138,8 @@ const MainLayout: React.FC = () => {
         return <AdminReports />;
       case 'data_management':
         return <AdminDataManagement />;
+      case 'projects':
+        return <Projects />;
       case 'settings':
         return <AdminSettings />;
       default:

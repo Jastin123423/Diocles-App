@@ -74,11 +74,11 @@ export const Sidebar: React.FC = () => {
 
     { id: 'my_sales', label: 'My Sales', icon: History },
     { id: 'debts', label: 'Madeni (Debts)', icon: FileText, badge: overdueDebtsCount > 0 ? `${overdueDebtsCount} Overdue` : debts.filter(d => d.status !== 'PAID').length || undefined, badgeColor: overdueDebtsCount > 0 ? 'red' : 'amber' },
-    { id: 'projects', label: 'Projects & Broadcast', icon: FolderKanban },
     { id: 'notifications', label: 'Taarifa & Vikumbusho', icon: Bell, badge: unreadNotifsCount > 0 ? unreadNotifsCount : undefined, badgeColor: 'red' },
     { id: 'receipts', label: 'Receipts', icon: Receipt },
 
     // Permission-gated items
+    { id: 'projects', label: 'Projects & Broadcast', icon: FolderKanban, requiresPermission: 'canManageProjects' },
     { id: 'sales', label: 'Sales History', icon: History, requiresAnyPermission: ['canEditSales', 'canDeleteSales'] },
     { id: 'inventory', label: 'Inventory Management', icon: Boxes, requiresPermission: 'canManageInventory' },
     { id: 'expenses', label: 'Expenses', icon: DollarSign, requiresAnyPermission: ['canViewExpenses', 'canRecordExpenses'] },
@@ -123,7 +123,7 @@ export const Sidebar: React.FC = () => {
       id="app-sidebar-nav"
       className="w-64 bg-slate-900 text-slate-300 border-r border-slate-800 flex flex-col justify-between shrink-0 select-none"
     >
-      <div className="py-3">
+      <div className="py-3 flex-1 overflow-y-auto">
         {/* Navigation Category Label */}
         <div className="px-4 pb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center justify-between">
           <span>{isSeller ? 'Seller Terminal' : 'Admin Control Panel'}</span>

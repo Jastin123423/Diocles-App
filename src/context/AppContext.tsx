@@ -53,7 +53,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   
   const isSyncingRef = useRef<boolean>(false);
   const isPushingRef = useRef<boolean>(false);
-  const lastPullTimeRef = useRef<number>(Date.now());
+  const lastPullTimeRef = useRef<number>(0);
   const PULL_INTERVAL = 900000; // 15 minutes between pulls (D1 cost optimization)
 
   const setSelectedShopId = (shopId: string) => {
@@ -188,16 +188,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // 1. FORCE FULL PULL ON FIRST LOAD (for incognito/new devices)
+  // 1. PULL LIVE CLOUD DATA ON LOAD (keeps preview, web, and app in sync)
   useEffect(() => {
-    const hasSynced = localStorage.getItem('omnibiz_has_synced');
-    
-    if (!hasSynced) {
-      console.log('[FirstLoad] No previous sync - pulling all data from D1...');
-      pullCloudData(true);
-    } else {
-      console.log('[FirstLoad] Has synced before - loading from local storage');
-    }
+    console.log('[Startup] Pulling latest live data from D1...');
+    pullCloudData(true);
   }, []);
 
   // 2. Listen to LocalDB changes and push immediately
@@ -307,6 +301,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (freshUser.role === 'ADMIN') {
       setActiveTab('dashboard');
+      setSelectedShopId('ALL');
     } else {
       setActiveTab('new_sale');
       const sellerShops = (dbState.shops || []).filter(
@@ -326,7 +321,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Push any pending items and pull latest data after login
     setTimeout(() => {
       pushPendingItems();
-      pullCloudData(false);
+      pullCloudData(db.getProducts().length === 0);
     }, 1000);
   };
 

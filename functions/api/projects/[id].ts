@@ -1,19 +1,27 @@
 // functions/api/projects/[id].ts
-// GET    /api/projects/:id    → single project with contacts
-// PUT    /api/projects/:id    → update name/description/color
-// DELETE /api/projects/:id    → delete project + contacts (cascade)
+// GET    /api/projects/:id    -> single project with contacts
+// PUT    /api/projects/:id    -> update name/description/color
+// DELETE /api/projects/:id    -> delete project + contacts (cascade)
 
-import type { PagesFunction } from '@cloudflare/workers-types';
 import {
-  json, optionsResponse, nowIso, projectRowToObj, contactRowToObj,
+  D1Database,
+  PagesHandler,
+  json,
+  optionsResponse,
+  nowIso,
+  projectRowToObj,
+  requireAuth,
 } from '../_helpers';
 
 type Env = { DB: D1Database };
 
-export const onRequestOptions: PagesFunction = async () => optionsResponse();
+export const onRequestOptions: PagesHandler = async () => optionsResponse();
 
-export const onRequestGet: PagesFunction<Env> = async ({ params, env }) => {
+export const onRequestGet: PagesHandler<Env> = async ({ params, request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const id = String(params.id || '');
     if (!id) return json({ success: false, error: 'Missing id' }, 400);
 
@@ -31,16 +39,19 @@ export const onRequestGet: PagesFunction<Env> = async ({ params, env }) => {
 
     return json({
       success: true,
-      project: projectRowToObj(projectRow, (contacts || []).map(contactRowToObj)),
+      project: projectRowToObj(projectRow, contacts || []),
     });
   } catch (err: any) {
     console.error('GET /api/projects/:id error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to load project.' }, 500);
   }
 };
 
-export const onRequestPut: PagesFunction<Env> = async ({ params, request, env }) => {
+export const onRequestPut: PagesHandler<Env> = async ({ params, request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const id = String(params.id || '');
     if (!id) return json({ success: false, error: 'Missing id' }, 400);
 
@@ -74,7 +85,6 @@ export const onRequestPut: PagesFunction<Env> = async ({ params, request, env })
       .bind(name, description, color, ts, id)
       .run();
 
-    // Return updated project (with contacts)
     const { results: contacts } = await env.DB
       .prepare(`SELECT * FROM project_contacts WHERE project_id = ? ORDER BY created_at ASC`)
       .bind(id)
@@ -84,21 +94,23 @@ export const onRequestPut: PagesFunction<Env> = async ({ params, request, env })
       success: true,
       project: projectRowToObj(
         { ...existing, name, description, color, updated_at: ts },
-        (contacts || []).map(contactRowToObj)
+        contacts || []
       ),
     });
   } catch (err: any) {
     console.error('PUT /api/projects/:id error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to update project.' }, 500);
   }
 };
 
-export const onRequestDelete: PagesFunction<Env> = async ({ params, env }) => {
+export const onRequestDelete: PagesHandler<Env> = async ({ params, request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const id = String(params.id || '');
     if (!id) return json({ success: false, error: 'Missing id' }, 400);
 
-    // Explicit delete (D1 foreign keys may not cascade if not enforced)
     await env.DB.prepare(`DELETE FROM project_contacts WHERE project_id = ?`).bind(id).run();
     const res = await env.DB.prepare(`DELETE FROM projects WHERE id = ?`).bind(id).run();
 
@@ -108,6 +120,6 @@ export const onRequestDelete: PagesFunction<Env> = async ({ params, env }) => {
     return json({ success: true });
   } catch (err: any) {
     console.error('DELETE /api/projects/:id error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to delete project.' }, 500);
   }
 };

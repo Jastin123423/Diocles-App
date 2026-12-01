@@ -145,27 +145,35 @@ export class InventoryService {
       const q = filter.search.trim().toLowerCase();
       list = list.filter(
         m =>
-          m.productName.toLowerCase().includes(q) ||
-          m.reason.toLowerCase().includes(q) ||
-          m.userName.toLowerCase().includes(q) ||
-          (m.shopName && m.shopName.toLowerCase().includes(q))
+          (m.productName || '').toLowerCase().includes(q) ||
+          (m.reason || '').toLowerCase().includes(q) ||
+          (m.userName || '').toLowerCase().includes(q) ||
+          (m.shopName || '').toLowerCase().includes(q)
       );
     }
     return list;
   }
 
   public static getInventoryValuation(shopId?: string, _currentUser?: User) {
-    let products = db.getProducts().filter(p => p.status === 'ACTIVE');
+    let products = (db.getProducts() || []).filter(p => (p.status ?? 'ACTIVE') === 'ACTIVE');
     if (shopId && shopId !== 'ALL') {
       products = products.filter(p => p.shopId === shopId);
     }
 
-    const totalCost = products.reduce((acc, p) => acc + p.currentStock * p.purchasePrice, 0);
-    const totalRetail = products.reduce((acc, p) => acc + p.currentStock * p.sellingPrice, 0);
-    const totalUnits = products.reduce((acc, p) => acc + Math.max(0, p.currentStock), 0);
+    const totalCost = products.reduce(
+      (acc, p) => acc + (p.currentStock || 0) * (p.purchasePrice || 0),
+      0
+    );
+    const totalRetail = products.reduce(
+      (acc, p) => acc + (p.currentStock || 0) * (p.sellingPrice || 0),
+      0
+    );
+    const totalUnits = products.reduce((acc, p) => acc + Math.max(0, p.currentStock || 0), 0);
     const potentialProfit = totalRetail - totalCost;
-    const lowStockCount = products.filter(p => p.currentStock > 0 && p.currentStock <= p.minStock).length;
-    const outOfStockCount = products.filter(p => p.currentStock <= 0).length;
+    const lowStockCount = products.filter(
+      p => (p.currentStock || 0) > 0 && (p.currentStock || 0) <= (p.minStock || 0)
+    ).length;
+    const outOfStockCount = products.filter(p => (p.currentStock || 0) <= 0).length;
 
     return {
       totalCost: Number(totalCost.toFixed(2)),

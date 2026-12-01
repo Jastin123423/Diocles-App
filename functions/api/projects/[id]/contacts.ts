@@ -1,21 +1,30 @@
 // functions/api/projects/[id]/contacts.ts
-// POST   /api/projects/:id/contacts         { name, phone, notes? } → add contact
-// PUT    /api/projects/:id/contacts         { contactId, name?, phone?, notes? } → update
-// DELETE /api/projects/:id/contacts         ?contactId=xxx → delete
+// POST   /api/projects/:id/contacts         { name, phone, notes? } -> add contact
+// PUT    /api/projects/:id/contacts         { contactId, name?, phone?, notes? } -> update
+// DELETE /api/projects/:id/contacts         ?contactId=xxx -> delete
 
-import type { PagesFunction } from '@cloudflare/workers-types';
 import {
-  json, optionsResponse, genId, nowIso, normalizePhone,
-  isValidPhone, contactRowToObj,
+  D1Database,
+  PagesHandler,
+  json,
+  optionsResponse,
+  genId,
+  nowIso,
+  normalizePhone,
+  isValidPhone,
+  requireAuth,
 } from '../../_helpers';
 
 type Env = { DB: D1Database };
 
-export const onRequestOptions: PagesFunction = async () => optionsResponse();
+export const onRequestOptions: PagesHandler = async () => optionsResponse();
 
-// ── POST — add contact ─────────────────────────────────────
-export const onRequestPost: PagesFunction<Env> = async ({ params, request, env }) => {
+// POST - add contact
+export const onRequestPost: PagesHandler<Env> = async ({ params, request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const projectId = String(params.id || '');
     if (!projectId) return json({ success: false, error: 'Missing project id' }, 400);
 
@@ -25,7 +34,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ params, request, env }
     const name = String(body.name || '').trim();
     const phoneRaw = String(body.phone || '').trim();
     const notes = body.notes ? String(body.notes).trim() : null;
-    const createdBy = body.createdBy ? String(body.createdBy) : null;
+    const createdBy = auth.userId;
 
     if (!name) return json({ success: false, error: 'Contact name is required' }, 400);
     if (!phoneRaw) return json({ success: false, error: 'Phone is required' }, 400);
@@ -35,14 +44,12 @@ export const onRequestPost: PagesFunction<Env> = async ({ params, request, env }
 
     const phone = normalizePhone(phoneRaw);
 
-    // Confirm project exists
     const project = await env.DB
       .prepare(`SELECT id FROM projects WHERE id = ?`)
       .bind(projectId)
       .first<any>();
     if (!project) return json({ success: false, error: 'Project not found' }, 404);
 
-    // Duplicate phone check
     const dup = await env.DB
       .prepare(`SELECT id, name FROM project_contacts WHERE project_id = ? AND phone = ?`)
       .bind(projectId, phone)
@@ -65,7 +72,6 @@ export const onRequestPost: PagesFunction<Env> = async ({ params, request, env }
       .bind(id, projectId, name, phone, notes, createdBy, ts)
       .run();
 
-    // Touch project.updated_at
     await env.DB
       .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
       .bind(ts, projectId)
@@ -77,13 +83,16 @@ export const onRequestPost: PagesFunction<Env> = async ({ params, request, env }
     });
   } catch (err: any) {
     console.error('POST /api/projects/:id/contacts error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to add contact.' }, 500);
   }
 };
 
-// ── PUT — update contact ───────────────────────────────────
-export const onRequestPut: PagesFunction<Env> = async ({ params, request, env }) => {
+// PUT - update contact
+export const onRequestPut: PagesHandler<Env> = async ({ params, request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const projectId = String(params.id || '');
     if (!projectId) return json({ success: false, error: 'Missing project id' }, 400);
 
@@ -110,7 +119,6 @@ export const onRequestPut: PagesFunction<Env> = async ({ params, request, env })
       }
       phone = normalizePhone(phoneRaw);
 
-      // Duplicate check against OTHER contacts in this project
       const dup = await env.DB
         .prepare(`SELECT id, name FROM project_contacts WHERE project_id = ? AND phone = ? AND id != ?`)
         .bind(projectId, phone, contactId)
@@ -131,7 +139,6 @@ export const onRequestPut: PagesFunction<Env> = async ({ params, request, env })
       .bind(name, phone, notes, contactId)
       .run();
 
-    // Touch project.updated_at
     const ts = nowIso();
     await env.DB
       .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
@@ -150,13 +157,16 @@ export const onRequestPut: PagesFunction<Env> = async ({ params, request, env })
     });
   } catch (err: any) {
     console.error('PUT /api/projects/:id/contacts error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to update contact.' }, 500);
   }
 };
 
-// ── DELETE — remove contact ────────────────────────────────
-export const onRequestDelete: PagesFunction<Env> = async ({ params, request, env }) => {
+// DELETE - remove contact
+export const onRequestDelete: PagesHandler<Env> = async ({ params, request, env }) => {
   try {
+    const auth = await requireAuth(request, env, { requireProjectsPermission: true });
+    if (auth.response) return auth.response;
+
     const projectId = String(params.id || '');
     if (!projectId) return json({ success: false, error: 'Missing project id' }, 400);
 
@@ -181,6 +191,6 @@ export const onRequestDelete: PagesFunction<Env> = async ({ params, request, env
     return json({ success: true });
   } catch (err: any) {
     console.error('DELETE /api/projects/:id/contacts error:', err);
-    return json({ success: false, error: err?.message || 'Server error' }, 500);
+    return json({ success: false, error: 'Failed to delete contact.' }, 500);
   }
 };

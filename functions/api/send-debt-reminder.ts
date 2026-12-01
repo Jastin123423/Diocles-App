@@ -1,37 +1,23 @@
 // functions/api/send-debt-reminder.ts
-import type { PagesFunction } from '@cloudflare/workers-types';
+import {
+  D1Database,
+  PagesHandler,
+  json,
+  optionsResponse,
+  normalizePhone,
+  isValidPhone,
+  requireAuth,
+} from './_helpers';
 
 type Env = {
+  DB?: D1Database;
   BEEM_API_KEY?: string;
   BEEM_SECRET_KEY?: string;
 };
 
-const cors = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-};
-
-const json = (data: any, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-  });
-
-export const onRequestOptions: PagesFunction = async () =>
-  new Response(null, { status: 204, headers: cors });
+export const onRequestOptions: PagesHandler = async () => optionsResponse();
 
 const VALID_SENDERS = ['DIOCLES L', 'P HARDWARE', 'GOBA STNARY'];
-
-const normalizePhone = (value: any) => {
-  let v = String(value || '').trim().replace(/[^\d+]/g, '');
-  if (!v) return '';
-  if (v.startsWith('+')) v = v.slice(1);
-  if (v.startsWith('00')) v = v.slice(2);
-  if (v.startsWith('0')) v = '255' + v.slice(1);
-  if (!v.startsWith('255')) v = '255' + v;
-  return v;
-};
 
 const toBase64 = (value: string) => btoa(value);
 
@@ -71,36 +57,53 @@ async function sendSingleSMS(params: {
       status: response.status,
       data: parsed,
       error: !response.ok
-        ? parsed?.message || parsed?.error_description || rawText
+        ? parsed?.message || parsed?.error_description || 'SMS gateway rejected request'
         : null,
     };
   } catch (err: any) {
-    return { success: false, status: 0, data: null, error: err.message };
+    return { success: false, status: 0, data: null, error: err?.message || 'Network error' };
   }
 }
 
-export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
+export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
   try {
-    const body = await request.json().catch(() => null);
+    const auth = await requireAuth(request, env);
+    if (auth.response) return auth.response;
+
+    const apiKey = env.BEEM_API_KEY?.trim();
+    const secretKey = env.BEEM_SECRET_KEY?.trim();
+    if (!apiKey || !secretKey) {
+      return json(
+        {
+          success: false,
+          error: 'SMS gateway is not configured on the server. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
+        },
+        500
+      );
+    }
+
+    const body: any = await request.json().catch(() => null);
 
     const phone = normalizePhone(body?.phone);
     const message = String(body?.message || '').trim();
     const sender = String(body?.sender || '').trim();
 
-    if (!phone) return json({ success: false, error: 'Namba ya simu batili' }, 400);
-    if (!message) return json({ success: false, error: 'Ujumbe hauwezi kuwa mtupu' }, 400);
+    if (!phone || !isValidPhone(phone)) {
+      return json({ success: false, error: 'Namba ya simu batili' }, 400);
+    }
+    if (!message) {
+      return json({ success: false, error: 'Ujumbe hauwezi kuwa mtupu' }, 400);
+    }
+    if (message.length > 1000) {
+      return json({ success: false, error: 'Ujumbe ni mrefu mno' }, 400);
+    }
     if (!VALID_SENDERS.includes(sender)) {
       return json({ success: false, error: `Sender "${sender}" hauruhusiwi` }, 400);
     }
 
-    const BEEM_API_KEY = env.BEEM_API_KEY || '4594d67f9df36874';
-    const BEEM_SECRET_KEY =
-      env.BEEM_SECRET_KEY ||
-      'YzRmMjU0OTlhZmFlNTdkODI2ZDAyNWY1YmJkMWYyMWNmZDQ0MDllZGI5MTg2YzE1ZTg5YmE4YTI4NmI1ZTY2Mw==';
-
     const result = await sendSingleSMS({
-      apiKey: BEEM_API_KEY,
-      secretKey: BEEM_SECRET_KEY,
+      apiKey,
+      secretKey,
       message,
       phone,
       source_addr: sender,
@@ -114,7 +117,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
       phone,
     });
   } catch (error: any) {
-    console.error('Error:', error);
-    return json({ success: false, error: error?.message }, 500);
+    console.error('POST /api/send-debt-reminder error:', error);
+    return json({ success: false, error: 'Imeshindikana kutuma ujumbe.' }, 500);
   }
 };

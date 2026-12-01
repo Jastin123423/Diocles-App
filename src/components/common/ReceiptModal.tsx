@@ -1,11 +1,13 @@
-import React, { useRef } from 'react';
-import { Printer, Download, Copy, X, Check, Store } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Printer, Download, Copy, X, Check, Store, Loader2 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { formatCurrency, formatDateTime } from '../../utils/formatters';
+import { downloadReceiptPdf } from '../../services/pdfService';
 
 export const ReceiptModal: React.FC = () => {
   const { activeReceipt, closeReceipt, dbState, addToast } = useApp();
-  const [copied, setCopied] = React.useState(false);
+  const [copied, setCopied] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const printRef = useRef<HTMLDivElement>(null);
 
   if (!activeReceipt) return null;
@@ -60,20 +62,26 @@ export const ReceiptModal: React.FC = () => {
     });
   };
 
-  const handleDownload = () => {
-    const text = generateReceiptPlainText();
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${activeReceipt.receiptNumber}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
-    addToast({
-      type: 'success',
-      title: 'Receipt Downloaded',
-      description: `Saved as ${activeReceipt.receiptNumber}.txt`,
-    });
+  const handleDownloadPdf = async () => {
+    setDownloadingPdf(true);
+    try {
+      const result = await downloadReceiptPdf(activeReceipt, settings);
+      if (result.success) {
+        addToast({
+          type: 'success',
+          title: 'Receipt PDF Downloaded',
+          description: `Saved as ${result.fileName || `${activeReceipt.receiptNumber}.pdf`}`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'PDF Export Failed',
+          description: result.error || 'Could not generate receipt PDF.',
+        });
+      }
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   return (
@@ -221,11 +229,16 @@ export const ReceiptModal: React.FC = () => {
             </button>
             <button
               id="download-receipt-btn"
-              onClick={handleDownload}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 border border-slate-700 transition"
+              onClick={handleDownloadPdf}
+              disabled={downloadingPdf}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-xs font-semibold text-emerald-300 border border-emerald-500/30 transition disabled:opacity-60"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Save .txt</span>
+              {downloadingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{downloadingPdf ? 'Saving...' : 'Download PDF'}</span>
             </button>
           </div>
 

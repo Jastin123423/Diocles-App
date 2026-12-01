@@ -1,6 +1,7 @@
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { useApp } from '../context/AppContext';
+import * as XLSX from 'xlsx';
+import { useApp } from '../../context/AppContext';
 import {
   BEEM_SENDERS,
   PROJECT_COLORS,
@@ -11,16 +12,31 @@ import {
   MessageTemplate,
   ScheduledMessage,
   ScheduledMessageStatus,
-  ScheduledMessageResult,
-} from '../types';
-import { formatDateTime } from '../utils/formatters';
+} from '../../types';
+import { formatDateTime } from '../../utils/formatters';
+import { CloudflareApi } from '../../services/cloudflareApi';
+import { sendBulkSms } from '../../services/beemService';
+import { downloadProjectContactsPdf } from '../../services/pdfService';
 import {
   FolderKanban, Plus, Search, X, Users, Edit2, Trash2, Download,
   ChevronDown, ChevronUp, MessageSquare, Send, Calendar, Clock,
   CheckCircle2, AlertTriangle, Loader2, Archive, RefreshCw, Copy,
   FileText, Phone, Palette, MoreVertical, CircleDot, Zap, Info,
-  Ban, History, PlayCircle, FileDown, FileSpreadsheet,
+  Ban, History, PlayCircle, FileDown, FileSpreadsheet, Upload,
 } from 'lucide-react';
+
+const PROJECTS_STORAGE_KEY = 'diocres_projects_v1';
+const TEMPLATES_STORAGE_KEY = 'diocres_msg_templates_v1';
+const SCHEDULED_STORAGE_KEY = 'diocres_scheduled_msgs_v1';
+
+const loadLocalJson = <T,>(key: string, fallback: T): T => {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+};
 
 // ─────────────────────────────────────────────────────────────
 // Color maps (Tailwind — safe classes only, no dynamic string building)
@@ -66,16 +82,49 @@ const validatePhone = (p: string) => {
 type TabKey = 'projects' | 'messages' | 'schedule';
 
 export const Projects: React.FC = () => {
-  const { currentUser, addToast } = useApp();
+  const { currentUser, dbState, addToast } = useApp();
 
   const [activeTab, setActiveTab] = useState<TabKey>('projects');
 
-  // ─── In-memory data (Phase 2: replace with /api fetches) ──
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [templates, setTemplates] = useState<MessageTemplate[]>([]);
-  const [scheduled, setScheduled] = useState<ScheduledMessage[]>([]);
+  // Persisted data (synced with /api/projects when online + localStorage cache)
+  const [projects, setProjects] = useState<Project[]>(() => loadLocalJson<Project[]>(PROJECTS_STORAGE_KEY, []));
+  const [templates, setTemplates] = useState<MessageTemplate[]>(() => loadLocalJson<MessageTemplate[]>(TEMPLATES_STORAGE_KEY, []));
+  const [scheduled, setScheduled] = useState<ScheduledMessage[]>(() => loadLocalJson<ScheduledMessage[]>(SCHEDULED_STORAGE_KEY, []));
 
   const [loadingData, setLoadingData] = useState(false);
+
+  // Sync projects from Cloudflare D1 API on mount
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingData(true);
+    CloudflareApi.getProjects()
+      .then(res => {
+        if (!cancelled && res?.success && Array.isArray(res.projects)) {
+          setProjects(res.projects);
+        }
+      })
+      .catch(() => {
+        // Offline or backend not configured — keep local cached projects
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingData(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    try { localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects)); } catch { /* ignore */ }
+  }, [projects]);
+
+  useEffect(() => {
+    try { localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(templates)); } catch { /* ignore */ }
+  }, [templates]);
+
+  useEffect(() => {
+    try { localStorage.setItem(SCHEDULED_STORAGE_KEY, JSON.stringify(scheduled)); } catch { /* ignore */ }
+  }, [scheduled]);
 
   // Projects tab state
   const [projectSearch, setProjectSearch] = useState('');
@@ -92,6 +141,21 @@ export const Projects: React.FC = () => {
   const [formContactName, setFormContactName] = useState('');
   const [formContactPhone, setFormContactPhone] = useState('');
   const [formContactNotes, setFormContactNotes] = useState('');
+
+  // Excel import state
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
+  const [importFileName, setImportFileName] = useState('');
+  const [importRows, setImportRows] = useState<Array<{
+    rowNum: number;
+    name: string;
+    phone: string;
+    normalizedPhone: string;
+    notes?: string;
+    status: 'READY' | 'DUPLICATE' | 'INVALID';
+    reason?: string;
+  }>>([]);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [isImportingContacts, setIsImportingContacts] = useState(false);
 
   // Delete confirmation
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
@@ -114,8 +178,14 @@ export const Projects: React.FC = () => {
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
   const [saveTemplateTitle, setSaveTemplateTitle] = useState('');
 
-  // Scheduled list filters
+  // Scheduled list filters & edit/delete state
   const [scheduleStatusFilter, setScheduleStatusFilter] = useState<'ALL' | ScheduledMessageStatus>('ALL');
+  const [editingScheduled, setEditingScheduled] = useState<ScheduledMessage | null>(null);
+  const [formEditSchedProjectId, setFormEditSchedProjectId] = useState('');
+  const [formEditSchedSender, setFormEditSchedSender] = useState<BeemSender>(BEEM_SENDERS[0]);
+  const [formEditSchedBody, setFormEditSchedBody] = useState('');
+  const [formEditSchedAt, setFormEditSchedAt] = useState('');
+  const [deletingScheduledId, setDeletingScheduledId] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -181,7 +251,7 @@ export const Projects: React.FC = () => {
     setIsProjectModalOpen(true);
   };
 
-  const handleSaveProject = (e: React.FormEvent) => {
+  const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
     if (!formProjectName.trim()) {
@@ -189,27 +259,32 @@ export const Projects: React.FC = () => {
       return;
     }
 
+    const name = formProjectName.trim();
+    const description = formProjectDesc.trim() || undefined;
+
     if (editingProject) {
-      setProjects(prev =>
-        prev.map(p =>
-          p.id === editingProject.id
-            ? {
-                ...p,
-                name: formProjectName.trim(),
-                description: formProjectDesc.trim() || undefined,
-                color: formProjectColor,
-                updatedAt: new Date().toISOString(),
-              }
-            : p
-        )
-      );
+      const updatedLocal = {
+        ...editingProject,
+        name,
+        description,
+        color: formProjectColor,
+        updatedAt: new Date().toISOString(),
+      };
+      setProjects(prev => prev.map(p => (p.id === editingProject.id ? updatedLocal : p)));
+      CloudflareApi.updateProject(editingProject.id, { name, description, color: formProjectColor })
+        .then(res => {
+          if (res?.success && res.project) {
+            setProjects(prev => prev.map(p => (p.id === editingProject.id ? res.project : p)));
+          }
+        })
+        .catch(() => { /* keep local update */ });
       addToast({ type: 'success', title: 'Project updated' });
     } else {
-      // TODO Phase 2: POST /api/projects
+      const tempId = genId('proj');
       const newProject: Project = {
-        id: genId('proj'),
-        name: formProjectName.trim(),
-        description: formProjectDesc.trim() || undefined,
+        id: tempId,
+        name,
+        description,
         color: formProjectColor,
         contacts: [],
         createdAt: new Date().toISOString(),
@@ -217,6 +292,13 @@ export const Projects: React.FC = () => {
         createdBy: currentUser.id,
       };
       setProjects(prev => [newProject, ...prev]);
+      CloudflareApi.createProject({ name, description, color: formProjectColor, createdBy: currentUser.id })
+        .then(res => {
+          if (res?.success && res.project) {
+            setProjects(prev => prev.map(p => (p.id === tempId ? res.project : p)));
+          }
+        })
+        .catch(() => { /* keep local project */ });
       addToast({ type: 'success', title: 'Project created' });
     }
     setIsProjectModalOpen(false);
@@ -224,10 +306,11 @@ export const Projects: React.FC = () => {
 
   const handleDeleteProject = () => {
     if (!deletingProjectId) return;
-    // TODO Phase 2: DELETE /api/projects/:id
-    setProjects(prev => prev.filter(p => p.id !== deletingProjectId));
-    if (openProjectDetailId === deletingProjectId) setOpenProjectDetailId(null);
+    const idToDelete = deletingProjectId;
+    setProjects(prev => prev.filter(p => p.id !== idToDelete));
+    if (openProjectDetailId === idToDelete) setOpenProjectDetailId(null);
     setDeletingProjectId(null);
+    CloudflareApi.deleteProject(idToDelete).catch(() => { /* local delete already applied */ });
     addToast({ type: 'info', title: 'Project deleted' });
   };
 
@@ -278,21 +361,21 @@ export const Projects: React.FC = () => {
       return;
     }
 
+    const projectId = openProject.id;
+    const contactName = formContactName.trim();
+    const contactPhone = formContactPhone.trim();
+    const contactNotes = formContactNotes.trim() || undefined;
+
     if (editingContactId) {
-      // TODO Phase 2: PUT /api/projects/:id/contacts/:cid
+      const targetContactId = editingContactId;
       setProjects(prev =>
         prev.map(p =>
-          p.id === openProject.id
+          p.id === projectId
             ? {
                 ...p,
                 contacts: p.contacts.map(c =>
-                  c.id === editingContactId
-                    ? {
-                        ...c,
-                        name: formContactName.trim(),
-                        phone: formContactPhone.trim(),
-                        notes: formContactNotes.trim() || undefined,
-                      }
+                  c.id === targetContactId
+                    ? { ...c, name: contactName, phone: contactPhone, notes: contactNotes }
                     : c
                 ),
                 updatedAt: new Date().toISOString(),
@@ -300,23 +383,59 @@ export const Projects: React.FC = () => {
             : p
         )
       );
+      CloudflareApi.updateProjectContact(projectId, {
+        contactId: targetContactId,
+        name: contactName,
+        phone: contactPhone,
+        notes: contactNotes,
+      })
+        .then(res => {
+          if (res?.success && res.contact) {
+            setProjects(prev =>
+              prev.map(p =>
+                p.id === projectId
+                  ? { ...p, contacts: p.contacts.map(c => (c.id === targetContactId ? res.contact : c)) }
+                  : p
+              )
+            );
+          }
+        })
+        .catch(() => { /* keep local update */ });
       addToast({ type: 'success', title: 'Contact updated' });
     } else {
-      // TODO Phase 2: POST /api/projects/:id/contacts
+      const tempContactId = genId('ct');
       const newContact: ProjectContact = {
-        id: genId('ct'),
-        name: formContactName.trim(),
-        phone: formContactPhone.trim(),
-        notes: formContactNotes.trim() || undefined,
+        id: tempContactId,
+        name: contactName,
+        phone: contactPhone,
+        notes: contactNotes,
         createdAt: new Date().toISOString(),
       };
       setProjects(prev =>
         prev.map(p =>
-          p.id === openProject.id
+          p.id === projectId
             ? { ...p, contacts: [...p.contacts, newContact], updatedAt: new Date().toISOString() }
             : p
         )
       );
+      CloudflareApi.addProjectContact(projectId, {
+        name: contactName,
+        phone: contactPhone,
+        notes: contactNotes,
+        createdBy: currentUser?.id,
+      })
+        .then(res => {
+          if (res?.success && res.contact) {
+            setProjects(prev =>
+              prev.map(p =>
+                p.id === projectId
+                  ? { ...p, contacts: p.contacts.map(c => (c.id === tempContactId ? res.contact : c)) }
+                  : p
+              )
+            );
+          }
+        })
+        .catch(() => { /* keep local contact */ });
       addToast({ type: 'success', title: 'Contact added' });
     }
     resetContactForm();
@@ -324,16 +443,253 @@ export const Projects: React.FC = () => {
 
   const handleDeleteContact = () => {
     if (!openProject || !deletingContactId) return;
-    // TODO Phase 2: DELETE /api/projects/:id/contacts/:cid
+    const projectId = openProject.id;
+    const contactId = deletingContactId;
     setProjects(prev =>
       prev.map(p =>
-        p.id === openProject.id
-          ? { ...p, contacts: p.contacts.filter(c => c.id !== deletingContactId), updatedAt: new Date().toISOString() }
+        p.id === projectId
+          ? { ...p, contacts: p.contacts.filter(c => c.id !== contactId), updatedAt: new Date().toISOString() }
           : p
       )
     );
     setDeletingContactId(null);
+    CloudflareApi.deleteProjectContact(projectId, contactId).catch(() => { /* local delete already applied */ });
     addToast({ type: 'info', title: 'Contact removed' });
+  };
+
+  // ─────────────────────────────────────────────────────────
+  // EXCEL IMPORT contacts (.xlsx / .xls / .csv)
+  // ─────────────────────────────────────────────────────────
+  const handleDownloadExcelTemplate = () => {
+    const sampleRows = [
+      { Name: 'Juma Hassan', Phone: '0712345678', Notes: 'Mteja wa kudumu' },
+      { Name: 'Amina Ally', Phone: '255754123456', Notes: 'VIP' },
+    ];
+    const ws = XLSX.utils.json_to_sheet(sampleRows);
+    ws['!cols'] = [{ wch: 24 }, { wch: 18 }, { wch: 26 }];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Contacts');
+    XLSX.writeFile(wb, 'project_contacts_template.xlsx');
+    addToast({ type: 'success', title: 'Excel template imepakuliwa' });
+  };
+
+  const cellToString = (val: unknown): string => {
+    if (val === null || val === undefined) return '';
+    if (typeof val === 'number') {
+      return Number.isFinite(val) ? Math.round(val).toString() : '';
+    }
+    return String(val).trim();
+  };
+
+  const handleExcelFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !openProject) return;
+
+    if (file.size > 5 * 1024 * 1024) {
+      addToast({ type: 'error', title: 'Faili ni kubwa mno', description: 'Tumia faili isiyozidi 5MB.' });
+      return;
+    }
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const firstSheetName = workbook.SheetNames[0];
+      if (!firstSheetName) {
+        addToast({ type: 'error', title: 'Faili tupu', description: 'Hakuna karatasi (sheet) ndani ya faili.' });
+        return;
+      }
+
+      const sheet = workbook.Sheets[firstSheetName];
+      const matrix = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '' })
+        .filter(row => Array.isArray(row) && row.some(cell => cellToString(cell) !== ''));
+
+      if (matrix.length === 0) {
+        addToast({ type: 'error', title: 'Hakuna data', description: 'Faili la Excel halina majina wala namba.' });
+        return;
+      }
+
+      if (matrix.length > 5001) {
+        addToast({ type: 'error', title: 'Safu nyingi mno', description: 'Weka chini ya contacts 5,000 kwa faili moja.' });
+        return;
+      }
+
+      const NAME_KEYS = ['name', 'jina', 'full name', 'fullname', 'customer', 'mteja', 'contact name', 'person', 'majina'];
+      const PHONE_KEYS = ['phone', 'simu', 'namba', 'namba ya simu', 'number', 'phone number', 'mobile', 'tel', 'telephone', 'contact', 'mawasiliano', 'whatsapp'];
+      const NOTES_KEYS = ['notes', 'note', 'maelezo', 'comment', 'remarks', 'description', 'kumbukumbu'];
+
+      const firstRowNorm = matrix[0].map(c => cellToString(c).toLowerCase().replace(/[_-]+/g, ' ').trim());
+      let nameCol = firstRowNorm.findIndex(h => NAME_KEYS.some(k => h === k || h.includes(k)));
+      let phoneCol = firstRowNorm.findIndex(h => PHONE_KEYS.some(k => h === k || h.includes(k)));
+      let notesCol = firstRowNorm.findIndex(h => NOTES_KEYS.some(k => h === k || h.includes(k)));
+
+      const hasHeader = nameCol !== -1 || phoneCol !== -1;
+      if (!hasHeader) {
+        nameCol = 0;
+        phoneCol = 1;
+        notesCol = matrix[0].length >= 3 ? 2 : -1;
+      } else {
+        if (nameCol === -1) nameCol = phoneCol === 0 ? 1 : 0;
+        if (phoneCol === -1) phoneCol = nameCol === 0 ? 1 : 0;
+      }
+
+      const existingPhones = new Set(openProject.contacts.map(c => normalizePhone(c.phone)));
+      const seenInFile = new Set<string>();
+
+      const startIdx = hasHeader ? 1 : 0;
+      const parsed: typeof importRows = [];
+
+      for (let i = startIdx; i < matrix.length; i++) {
+        const row = matrix[i];
+        const rawName = cellToString(row[nameCol]);
+        const rawPhone = cellToString(row[phoneCol]);
+        const rawNotes = notesCol >= 0 ? cellToString(row[notesCol]) : '';
+
+        if (!rawName && !rawPhone) continue;
+
+        const normPhone = normalizePhone(rawPhone);
+
+        if (!rawName) {
+          parsed.push({
+            rowNum: i + 1,
+            name: '(No name)',
+            phone: rawPhone,
+            normalizedPhone: normPhone,
+            notes: rawNotes || undefined,
+            status: 'INVALID',
+            reason: 'Missing name',
+          });
+          continue;
+        }
+
+        if (!validatePhone(rawPhone)) {
+          parsed.push({
+            rowNum: i + 1,
+            name: rawName,
+            phone: rawPhone,
+            normalizedPhone: normPhone,
+            notes: rawNotes || undefined,
+            status: 'INVALID',
+            reason: 'Invalid phone number',
+          });
+          continue;
+        }
+
+        if (existingPhones.has(normPhone)) {
+          parsed.push({
+            rowNum: i + 1,
+            name: rawName,
+            phone: rawPhone,
+            normalizedPhone: normPhone,
+            notes: rawNotes || undefined,
+            status: 'DUPLICATE',
+            reason: 'Already in project',
+          });
+          continue;
+        }
+
+        if (seenInFile.has(normPhone)) {
+          parsed.push({
+            rowNum: i + 1,
+            name: rawName,
+            phone: rawPhone,
+            normalizedPhone: normPhone,
+            notes: rawNotes || undefined,
+            status: 'DUPLICATE',
+            reason: 'Duplicate in file',
+          });
+          continue;
+        }
+
+        seenInFile.add(normPhone);
+        parsed.push({
+          rowNum: i + 1,
+          name: rawName,
+          phone: rawPhone,
+          normalizedPhone: normPhone,
+          notes: rawNotes || undefined,
+          status: 'READY',
+        });
+      }
+
+      if (parsed.length === 0) {
+        addToast({ type: 'error', title: 'Hakuna contacts zilizopatikana', description: 'Hakikisha Excel ina safu za Name na Phone.' });
+        return;
+      }
+
+      setImportFileName(file.name);
+      setImportRows(parsed);
+      setIsImportModalOpen(true);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Imeshindikana kusoma Excel',
+        description: err?.message || 'Hakikisha faili ni .xlsx, .xls au .csv sahihi.',
+      });
+    }
+  };
+
+  const handleConfirmExcelImport = async () => {
+    if (!openProject) return;
+    const readyRows = importRows.filter(r => r.status === 'READY');
+    if (readyRows.length === 0) {
+      setIsImportModalOpen(false);
+      return;
+    }
+
+    setIsImportingContacts(true);
+    const projectId = openProject.id;
+    const ts = new Date().toISOString();
+
+    const newContacts: ProjectContact[] = readyRows.map((r, idx) => ({
+      id: `${genId('ct')}_${idx}`,
+      name: r.name,
+      phone: r.normalizedPhone || r.phone,
+      notes: r.notes,
+      createdAt: ts,
+    }));
+
+    setProjects(prev =>
+      prev.map(p =>
+        p.id === projectId
+          ? { ...p, contacts: [...p.contacts, ...newContacts], updatedAt: ts }
+          : p
+      )
+    );
+
+    // Sync to Cloudflare D1 in background (best-effort)
+    Promise.allSettled(
+      newContacts.map(c =>
+        CloudflareApi.addProjectContact(projectId, {
+          name: c.name,
+          phone: c.phone,
+          notes: c.notes,
+          createdBy: currentUser?.id,
+        }).then(res => {
+          if (res?.success && res.contact) {
+            setProjects(prev =>
+              prev.map(p =>
+                p.id === projectId
+                  ? { ...p, contacts: p.contacts.map(existing => (existing.id === c.id ? res.contact : existing)) }
+                  : p
+              )
+            );
+          }
+        })
+      )
+    ).catch(() => { /* local contacts already saved */ });
+
+    const skippedCount = importRows.length - readyRows.length;
+    addToast({
+      type: 'success',
+      title: `${readyRows.length} contacts zimeingizwa`,
+      description: skippedCount > 0 ? `${skippedCount} zilirukwa (zimejirudia au batili).` : `Zimeongezwa kwenye "${openProject.name}".`,
+    });
+
+    setIsImportingContacts(false);
+    setIsImportModalOpen(false);
+    setImportRows([]);
+    setImportFileName('');
   };
 
   // ─────────────────────────────────────────────────────────
@@ -356,34 +712,21 @@ export const Projects: React.FC = () => {
     addToast({ type: 'success', title: 'CSV imepakuliwa' });
   };
 
-  const handleExportPDF = () => {
+  const handleExportPDF = async () => {
     if (!openProject) return;
-    const w = window.open('', '_blank');
-    if (!w) {
-      addToast({ type: 'error', title: 'Popup imezuiwa. Ruhusu popups.' });
-      return;
+    try {
+      const res = await downloadProjectContactsPdf({
+        project: openProject,
+        settings: dbState.settings,
+      });
+      if (res.success) {
+        addToast({ type: 'success', title: 'PDF imepakuliwa' });
+      } else {
+        addToast({ type: 'error', title: 'Imeshindikana kutengeneza PDF', description: res.error });
+      }
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Hitilafu ya PDF', description: err?.message || 'Imeshindikana kutengeneza PDF.' });
     }
-    const rows = openProject.contacts
-      .map(
-        (c, i) =>
-          `<tr><td style="padding:6px;border-bottom:1px solid #ddd">${i + 1}</td><td style="padding:6px;border-bottom:1px solid #ddd">${c.name}</td><td style="padding:6px;border-bottom:1px solid #ddd">${formatPhoneDisplay(c.phone)}</td><td style="padding:6px;border-bottom:1px solid #ddd">${c.notes || ''}</td></tr>`
-      )
-      .join('');
-    w.document.write(`
-      <html><head><title>${openProject.name}</title></head>
-      <body style="font-family:Arial;padding:20px">
-        <h2>${openProject.name}</h2>
-        <p>Contacts: ${openProject.contacts.length}</p>
-        <table style="width:100%;border-collapse:collapse;font-size:12px">
-          <thead><tr style="background:#eee"><th style="padding:8px;text-align:left">#</th><th style="padding:8px;text-align:left">Name</th><th style="padding:8px;text-align:left">Phone</th><th style="padding:8px;text-align:left">Notes</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </body></html>
-    `);
-    w.document.close();
-    w.focus();
-    setTimeout(() => w.print(), 500);
-    addToast({ type: 'success', title: 'PDF tayari kuchapishwa' });
   };
 
   // ─────────────────────────────────────────────────────────
@@ -537,18 +880,110 @@ export const Projects: React.FC = () => {
   };
 
   const handleCancelSchedule = (id: string) => {
-    // TODO Phase 2: DELETE /api/scheduled-messages/:id
     setScheduled(prev => prev.map(s => (s.id === id ? { ...s, status: 'CANCELLED' as ScheduledMessageStatus } : s)));
     addToast({ type: 'info', title: 'Schedule cancelled' });
   };
 
-  const handleRetryFailed = (id: string) => {
-    // TODO Phase 2: POST /api/scheduled-messages/:id/run
+  const toLocalDateTimeInput = (iso: string) => {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const openEditScheduled = (sm: ScheduledMessage) => {
+    setEditingScheduled(sm);
+    setFormEditSchedProjectId(sm.projectId);
+    setFormEditSchedSender(sm.sender);
+    setFormEditSchedBody(sm.body);
+    setFormEditSchedAt(toLocalDateTimeInput(sm.scheduledAt));
+  };
+
+  const handleSaveEditedScheduled = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingScheduled) return;
+    const proj = projects.find(p => p.id === formEditSchedProjectId);
+    if (!proj) {
+      addToast({ type: 'error', title: 'Chagua project' });
+      return;
+    }
+    if (!formEditSchedBody.trim()) {
+      addToast({ type: 'error', title: 'Andika ujumbe' });
+      return;
+    }
+    if (!formEditSchedAt) {
+      addToast({ type: 'error', title: 'Chagua tarehe na saa' });
+      return;
+    }
+
+    setScheduled(prev =>
+      prev.map(s =>
+        s.id === editingScheduled.id
+          ? {
+              ...s,
+              projectId: proj.id,
+              projectName: proj.name,
+              sender: formEditSchedSender,
+              body: formEditSchedBody.trim(),
+              scheduledAt: new Date(formEditSchedAt).toISOString(),
+              status: s.status === 'CANCELLED' ? 'SCHEDULED' : s.status,
+              stats: { ...s.stats, total: proj.contacts.length },
+            }
+          : s
+      )
+    );
+    setEditingScheduled(null);
+    addToast({ type: 'success', title: 'Scheduled message updated' });
+  };
+
+  const handleDeleteScheduled = () => {
+    if (!deletingScheduledId) return;
+    setScheduled(prev => prev.filter(s => s.id !== deletingScheduledId));
+    setDeletingScheduledId(null);
+    addToast({ type: 'info', title: 'Scheduled message deleted' });
+  };
+
+  const handleRetryFailed = async (id: string) => {
+    const target = scheduled.find(s => s.id === id);
+    if (!target) return;
+
     addToast({
       type: 'info',
-      title: 'Retry queued',
-      description: 'Failed recipients will be retried — Phase 2 will dispatch via /api/send-bulk-sms.',
+      title: 'Inatuma ujumbe...',
+      description: `Inatuma tena kwa mradi "${target.projectName}".`,
     });
+
+    const res = await sendBulkSms({
+      projectId: target.projectId,
+      sender: target.sender,
+      body: target.body,
+    });
+
+    if (res.success && res.stats) {
+      setScheduled(prev =>
+        prev.map(s =>
+          s.id === id
+            ? {
+                ...s,
+                status: res.status || 'SENT',
+                stats: res.stats!,
+                results: res.results,
+              }
+            : s
+        )
+      );
+      addToast({
+        type: res.stats.failed === 0 ? 'success' : 'info',
+        title: 'Ujumbe umetumwa',
+        description: res.message || `${res.stats.sent}/${res.stats.total} imetumwa.`,
+      });
+    } else {
+      addToast({
+        type: 'error',
+        title: 'Imeshindikana kutuma',
+        description: res.error || 'Hitilafu ya kutuma SMS.',
+      });
+    }
   };
 
   // ─────────────────────────────────────────────────────────
@@ -578,6 +1013,11 @@ export const Projects: React.FC = () => {
       case 'CANCELLED': return <span className={`${base} bg-slate-700 text-slate-300 border-slate-600`}><Ban className="w-3 h-3" /> Cancelled</span>;
     }
   };
+
+  // Access guard: Admin OR Seller with canManageProjects permission
+  if (!currentUser || (currentUser.role !== 'ADMIN' && !currentUser.permissions?.canManageProjects)) {
+    return null;
+  }
 
   // ─────────────────────────────────────────────────────────
   // RENDER
@@ -685,21 +1125,21 @@ export const Projects: React.FC = () => {
                         <div className={`p-2 rounded-lg ${c.bg} ${c.text} border ${c.border}`}>
                           <FolderKanban className="w-4 h-4" />
                         </div>
-                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition"
+                        <div className="flex items-center gap-1"
                           onClick={e => e.stopPropagation()}>
                           <button
                             onClick={() => openEditProject(p)}
-                            className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
-                            title="Edit"
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-semibold flex items-center gap-1 transition"
+                            title="Edit project"
                           >
-                            <Edit2 className="w-3.5 h-3.5" />
+                            <Edit2 className="w-3 h-3" /> Edit
                           </button>
                           <button
                             onClick={() => setDeletingProjectId(p.id)}
-                            className="p-1.5 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white"
-                            title="Delete"
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white text-[10px] font-semibold flex items-center gap-1 transition"
+                            title="Delete project"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3 h-3" /> Delete
                           </button>
                         </div>
                       </div>
@@ -757,18 +1197,18 @@ export const Projects: React.FC = () => {
                           </span>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 shrink-0">
                         <button onClick={() => handleReuseTemplate(t)}
-                          className="p-1.5 rounded bg-violet-600 hover:bg-violet-500 text-white" title="Reuse">
-                          <Copy className="w-3.5 h-3.5" />
+                          className="px-2 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white text-[10px] font-semibold flex items-center gap-1 transition" title="Use in composer">
+                          <Copy className="w-3 h-3" /> Use
                         </button>
                         <button onClick={() => openEditTemplate(t)}
-                          className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300" title="Edit">
-                          <Edit2 className="w-3.5 h-3.5" />
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-semibold flex items-center gap-1 transition" title="Edit message">
+                          <Edit2 className="w-3 h-3" /> Edit
                         </button>
                         <button onClick={() => setDeletingTemplateId(t.id)}
-                          className="p-1.5 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white" title="Delete">
-                          <Trash2 className="w-3.5 h-3.5" />
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white text-[10px] font-semibold flex items-center gap-1 transition" title="Delete message">
+                          <Trash2 className="w-3 h-3" /> Delete
                         </button>
                       </div>
                     </div>
@@ -941,22 +1381,29 @@ export const Projects: React.FC = () => {
                           {sm.stats.sent > 0 && <span className="text-emerald-400"><CheckCircle2 className="w-3 h-3 inline" /> {sm.stats.sent}</span>}
                           {sm.stats.failed > 0 && <span className="text-rose-400"><AlertTriangle className="w-3 h-3 inline" /> {sm.stats.failed}</span>}
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {sm.status !== 'SENT' && (
+                            <button onClick={() => openEditScheduled(sm)}
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-semibold flex items-center gap-1 transition"
+                              title="Edit scheduled message">
+                              <Edit2 className="w-3 h-3" /> Edit
+                            </button>
+                          )}
                           {sm.status === 'SCHEDULED' && (
                             <button onClick={() => handleCancelSchedule(sm.id)}
-                              className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white text-[10px] font-semibold flex items-center gap-1">
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-amber-600 text-slate-300 hover:text-white text-[10px] font-semibold flex items-center gap-1 transition">
                               <Ban className="w-3 h-3" /> Cancel
                             </button>
                           )}
                           {(sm.status === 'PARTIAL' || sm.status === 'FAILED') && (
                             <button onClick={() => handleRetryFailed(sm.id)}
-                              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-semibold flex items-center gap-1">
+                              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-semibold flex items-center gap-1 transition">
                               <RefreshCw className="w-3 h-3" /> Retry failed
                             </button>
                           )}
                           {sm.results && sm.results.length > 0 && (
                             <button
-                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold flex items-center gap-1"
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold flex items-center gap-1 transition"
                               title="View results"
                               onClick={() => {
                                 const failed = sm.results!.filter(r => !r.success);
@@ -970,6 +1417,11 @@ export const Projects: React.FC = () => {
                               <History className="w-3 h-3" /> Results
                             </button>
                           )}
+                          <button onClick={() => setDeletingScheduledId(sm.id)}
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white text-[10px] font-semibold flex items-center gap-1 transition"
+                            title="Delete message">
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -985,7 +1437,7 @@ export const Projects: React.FC = () => {
           MODAL: PROJECT CREATE / EDIT
       ═══════════════════════════════════════════════ */}
       {isProjectModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
           <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-md overflow-hidden">
             <div className="p-4 bg-slate-850 border-b border-slate-800 flex items-center justify-between">
               <h3 className="font-bold text-sm text-white flex items-center gap-2">
@@ -1061,25 +1513,60 @@ export const Projects: React.FC = () => {
                   </p>
                 </div>
               </div>
-              <button onClick={() => setOpenProjectDetailId(null)} className="text-slate-400 hover:text-white p-1 rounded-lg shrink-0">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={() => openEditProject(openProject)}
+                  className="px-2.5 py-1.5 rounded-lg bg-black/30 hover:bg-black/50 text-slate-200 text-xs font-semibold flex items-center gap-1 transition"
+                  title="Edit project"
+                >
+                  <Edit2 className="w-3.5 h-3.5" /> Edit
+                </button>
+                <button
+                  onClick={() => setDeletingProjectId(openProject.id)}
+                  className="px-2.5 py-1.5 rounded-lg bg-black/30 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-semibold flex items-center gap-1 transition"
+                  title="Delete project"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Delete
+                </button>
+                <button onClick={() => setOpenProjectDetailId(null)} className="text-slate-400 hover:text-white p-1 rounded-lg">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="p-4 overflow-y-auto flex-1 space-y-3">
+              <input
+                ref={excelInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleExcelFileSelected}
+                className="hidden"
+              />
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <button onClick={openAddContact}
-                  className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5">
-                  <Plus className="w-3.5 h-3.5" /> Add Contact
-                </button>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button onClick={openAddContact}
+                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition">
+                    <Plus className="w-3.5 h-3.5" /> Add Contact
+                  </button>
+                  <button onClick={() => excelInputRef.current?.click()}
+                    className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                    title="Import names & phones from Excel (.xlsx, .xls, .csv)">
+                    <Upload className="w-3.5 h-3.5" /> Import Excel
+                  </button>
+                  <button onClick={handleDownloadExcelTemplate}
+                    className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium flex items-center gap-1 transition"
+                    title="Download sample Excel template">
+                    <Download className="w-3.5 h-3.5" /> Template
+                  </button>
+                </div>
                 <div className="flex items-center gap-1.5">
                   <button onClick={handleExportCSV}
-                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5"
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition"
                     title="Export as CSV">
                     <FileSpreadsheet className="w-3.5 h-3.5" /> CSV
                   </button>
                   <button onClick={handleExportPDF}
-                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5"
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition"
                     title="Export as PDF">
                     <FileDown className="w-3.5 h-3.5" /> PDF
                   </button>
@@ -1089,7 +1576,7 @@ export const Projects: React.FC = () => {
               {openProject.contacts.length === 0 ? (
                 <div className="py-10 text-center text-slate-500 border border-dashed border-slate-800 rounded-xl">
                   <Users className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                  <div className="text-xs">No contacts yet. Click "Add Contact".</div>
+                  <div className="text-xs">No contacts yet. Click "Add Contact" or "Import Excel".</div>
                 </div>
               ) : (
                 <div className="border border-slate-800 rounded-xl overflow-hidden">
@@ -1219,7 +1706,7 @@ export const Projects: React.FC = () => {
 
       {/* Confirm delete: project */}
       {deletingProjectId && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
           <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
             <div className="p-5">
               <div className="flex items-center gap-2 mb-3 text-rose-400">
@@ -1244,7 +1731,7 @@ export const Projects: React.FC = () => {
 
       {/* Confirm delete: contact */}
       {deletingContactId && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
           <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
             <div className="p-5">
               <div className="flex items-center gap-2 mb-3 text-rose-400">
@@ -1289,6 +1776,239 @@ export const Projects: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Modal: Edit Scheduled Message */}
+      {editingScheduled && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="p-4 bg-slate-850 border-b border-slate-800 flex items-center justify-between">
+              <h3 className="font-bold text-sm text-white flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-emerald-400" />
+                Edit Scheduled Message
+              </h3>
+              <button onClick={() => setEditingScheduled(null)} className="text-slate-400 hover:text-white p-1 rounded">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditedScheduled} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Project *</label>
+                <select
+                  required
+                  value={formEditSchedProjectId}
+                  onChange={e => setFormEditSchedProjectId(e.target.value)}
+                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
+                >
+                  {projects.map(p => (
+                    <option key={p.id} value={p.id}>{p.name} ({p.contacts.length} contacts)</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Sender *</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {BEEM_SENDERS.map(s => (
+                    <button key={s} type="button" onClick={() => setFormEditSchedSender(s)}
+                      className={`py-2 px-1 rounded-lg border text-[10px] font-semibold text-center transition ${
+                        formEditSchedSender === s
+                          ? 'bg-blue-600/20 border-blue-500 text-blue-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:bg-slate-900'
+                      }`}>
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Schedule at *</label>
+                <input
+                  type="datetime-local"
+                  required
+                  value={formEditSchedAt}
+                  onChange={e => setFormEditSchedAt(e.target.value)}
+                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1 flex items-center justify-between">
+                  <span>Message body *</span>
+                  <span className="text-[10px] text-slate-500">Use <code className="bg-slate-800 px-1 rounded">{'{name}'}</code></span>
+                </label>
+                <textarea
+                  rows={5}
+                  required
+                  value={formEditSchedBody}
+                  onChange={e => setFormEditSchedBody(e.target.value)}
+                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500 resize-none font-mono"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
+                <button type="button" onClick={() => setEditingScheduled(null)}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition">
+                  Cancel
+                </button>
+                <button type="submit"
+                  className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-sm transition">
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm delete: scheduled message */}
+      {deletingScheduledId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
+            <div className="p-5">
+              <div className="flex items-center gap-2 mb-3 text-rose-400">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="font-bold text-sm text-white">Delete scheduled message?</h3>
+              </div>
+              <p className="text-xs text-slate-300 mb-4">This scheduled message will be permanently removed.</p>
+              <div className="flex justify-end gap-2">
+                <button onClick={() => setDeletingScheduledId(null)}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800">
+                  Cancel
+                </button>
+                <button onClick={handleDeleteScheduled}
+                  className="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold">
+                  Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Excel Import Preview */}
+      {isImportModalOpen && openProject && (() => {
+        const readyCount = importRows.filter(r => r.status === 'READY').length;
+        const dupCount = importRows.filter(r => r.status === 'DUPLICATE').length;
+        const invalidCount = importRows.filter(r => r.status === 'INVALID').length;
+
+        return (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
+              <div className="p-4 bg-slate-850 border-b border-slate-800 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="p-1.5 rounded-lg bg-blue-500/15 text-blue-400 border border-blue-500/30">
+                    <FileSpreadsheet className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-sm text-white truncate">Import Contacts from Excel</h3>
+                    <p className="text-[11px] text-slate-400 truncate">
+                      {importFileName} → <span className="text-slate-200 font-medium">{openProject.name}</span>
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setIsImportModalOpen(false)}
+                  className="text-slate-400 hover:text-white p-1 rounded"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 space-y-3 flex-1 overflow-y-auto">
+                {/* Summary Strip */}
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
+                    <div className="text-[10px] uppercase font-semibold text-emerald-300">Ready to Import</div>
+                    <div className="text-lg font-bold font-mono text-emerald-400">{readyCount}</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                    <div className="text-[10px] uppercase font-semibold text-amber-300">Duplicates Skipped</div>
+                    <div className="text-lg font-bold font-mono text-amber-400">{dupCount}</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25">
+                    <div className="text-[10px] uppercase font-semibold text-rose-300">Invalid Rows</div>
+                    <div className="text-lg font-bold font-mono text-rose-400">{invalidCount}</div>
+                  </div>
+                </div>
+
+                {/* Preview Table */}
+                <div className="border border-slate-800 rounded-xl overflow-hidden">
+                  <div className="max-h-72 overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider sticky top-0">
+                        <tr>
+                          <th className="p-2.5">Row</th>
+                          <th className="p-2.5">Name</th>
+                          <th className="p-2.5">Phone</th>
+                          <th className="p-2.5">Notes</th>
+                          <th className="p-2.5 text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800">
+                        {importRows.map((row, idx) => (
+                          <tr key={`${row.rowNum}-${idx}`} className={row.status === 'READY' ? '' : 'opacity-65 bg-slate-950/40'}>
+                            <td className="p-2.5 font-mono text-slate-500">{row.rowNum}</td>
+                            <td className="p-2.5 font-semibold text-white">{row.name}</td>
+                            <td className="p-2.5 font-mono text-slate-300">
+                              {row.status === 'READY' ? formatPhoneDisplay(row.normalizedPhone) : row.phone || '—'}
+                            </td>
+                            <td className="p-2.5 text-slate-400 truncate max-w-[140px]">{row.notes || '—'}</td>
+                            <td className="p-2.5 text-right whitespace-nowrap">
+                              {row.status === 'READY' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
+                                  <CheckCircle2 className="w-3 h-3" /> Ready
+                                </span>
+                              )}
+                              {row.status === 'DUPLICATE' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-semibold">
+                                  {row.reason}
+                                </span>
+                              )}
+                              {row.status === 'INVALID' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-semibold">
+                                  {row.reason}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 border-t border-slate-800 bg-slate-950/50 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadExcelTemplate}
+                  className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1 font-medium"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download Sample Excel
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsImportModalOpen(false)}
+                    className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={readyCount === 0 || isImportingContacts}
+                    onClick={handleConfirmExcelImport}
+                    className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5"
+                  >
+                    {isImportingContacts ? (
+                      <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Importing...</>
+                    ) : (
+                      <><Upload className="w-3.5 h-3.5" /> Import {readyCount} Contacts</>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

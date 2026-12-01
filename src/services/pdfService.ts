@@ -6,6 +6,7 @@ import {
   DebtType,
   InventoryMovement,
   Product,
+  Project,
   Purchase,
   Sale,
   Shop,
@@ -1533,4 +1534,75 @@ export async function downloadExpensesPdf(params: {
     doc,
     `Expenses_Report_${periodLabel.replace(/\s+/g, '_')}_${toEATYMD()}.pdf`
   );
+}
+
+// ============================================================================
+// 10. PROJECT CONTACTS DIRECTORY PDF
+// ============================================================================
+export async function downloadProjectContactsPdf(params: {
+  project: Project;
+  settings: BusinessSettings;
+}): Promise<SaveDocumentResult> {
+  const { project, settings } = params;
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+
+  const formatPhone = (p: string) => {
+    const digits = String(p || '').replace(/[^\d]/g, '');
+    if (digits.startsWith('255') && digits.length === 12) {
+      return `0${digits.slice(3, 6)} ${digits.slice(6, 9)} ${digits.slice(9)}`;
+    }
+    return p || '-';
+  };
+
+  let y = drawDocumentHeader(
+    doc,
+    settings.businessName || 'Diocres POS',
+    `Project Contacts: ${project.name}`,
+    [
+      `Contacts: ${project.contacts.length}`,
+      project.description ? `Note: ${project.description}` : 'Directory Export',
+      `Generated: ${formatDateTime(new Date().toISOString())} EAT`,
+    ],
+    [37, 99, 235]
+  );
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: 14, right: 14, bottom: 18 },
+    head: [['#', 'Contact Name', 'Phone Number', 'Notes']],
+    body:
+      project.contacts.length > 0
+        ? project.contacts.map((c, idx) => [
+            String(idx + 1),
+            c.name,
+            formatPhone(c.phone),
+            c.notes || '-',
+          ])
+        : [['-', 'No contacts recorded in this project yet.', '', '']],
+    styles: {
+      fontSize: 8.5,
+      cellPadding: 2.5,
+      textColor: [15, 23, 42],
+    },
+    headStyles: {
+      fillColor: [30, 41, 59],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+    },
+    columnStyles: {
+      0: { cellWidth: 12, halign: 'center' },
+      1: { fontStyle: 'bold', cellWidth: 54 },
+      2: { cellWidth: 42 },
+      3: { cellWidth: 'auto' },
+    },
+    alternateRowStyles: { fillColor: [248, 250, 252] },
+  });
+
+  addPageFooters(
+    doc,
+    `${settings.businessName || 'Diocres POS'} - Project Contacts | ${settings.phone || ''}`
+  );
+
+  const safeName = project.name.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_|_$/g, '') || 'Project';
+  return saveAndOpenPdf(doc, `${safeName}_Contacts_${toEATYMD()}.pdf`);
 }

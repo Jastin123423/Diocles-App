@@ -522,6 +522,11 @@ export const AdminSellers: React.FC = () => {
                           Manage Sellers
                         </span>
                       )}
+                      {seller.permissions?.canManageProjects && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-950/50 text-violet-300 border border-violet-800/40">
+                          Projects & Broadcast
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -855,6 +860,16 @@ export const AdminSellers: React.FC = () => {
                       className="rounded border-slate-700 bg-slate-900 text-blue-600 focus:ring-blue-500"
                     />
                   </label>
+
+                  <label className="flex items-center justify-between cursor-pointer p-1.5 rounded hover:bg-slate-900">
+                    <span className="text-xs text-slate-200">Projects & Broadcast (Manage projects & SMS)</span>
+                    <input
+                      type="checkbox"
+                      checked={sellerPermissions.canManageProjects || false}
+                      onChange={() => togglePermission('canManageProjects')}
+                      className="rounded border-slate-700 bg-slate-900 text-blue-600 focus:ring-blue-500"
+                    />
+                  </label>
                 </div>
               </div>
 
@@ -1086,6 +1101,16 @@ export const AdminSellers: React.FC = () => {
                       type="checkbox"
                       checked={sellerPermissions.canManageSellers || false}
                       onChange={() => togglePermission('canManageSellers')}
+                      className="rounded border-slate-700 bg-slate-900 text-blue-600 focus:ring-blue-500"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between cursor-pointer p-1.5 rounded hover:bg-slate-900">
+                    <span className="text-xs text-slate-200">Projects & Broadcast (Manage projects & SMS)</span>
+                    <input
+                      type="checkbox"
+                      checked={sellerPermissions.canManageProjects || false}
+                      onChange={() => togglePermission('canManageProjects')}
                       className="rounded border-slate-700 bg-slate-900 text-blue-600 focus:ring-blue-500"
                     />
                   </label>

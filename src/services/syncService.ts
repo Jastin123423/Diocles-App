@@ -63,8 +63,8 @@ export class SyncService {
     };
   }
 
-  public static async processSyncQueue(currentUser?: User): Promise<{ success: boolean; processedCount: number; message?: string }> {
-    if (!this.shouldSync() && !this.isSyncing) {
+  public static async processSyncQueue(currentUser?: User, force: boolean = false): Promise<{ success: boolean; processedCount: number; message?: string }> {
+    if (!force && !this.shouldSync() && !this.isSyncing) {
       return { success: true, processedCount: 0, message: 'Sync skipped - no pending changes' };
     }
 
@@ -178,132 +178,13 @@ export class SyncService {
   public static applyCloudData(cloudData: any): void {
     if (!cloudData) return;
 
-    // Apply shops
-    if (cloudData.shops && cloudData.shops.length > 0) {
-      const localShops = db.getShops();
-      const merged = [...localShops];
-
-      cloudData.shops.forEach((cloudShop: any) => {
-        const index = merged.findIndex(s => s.id === cloudShop.id);
-        const shopData = {
-          id: cloudShop.id,
-          name: cloudShop.name,
-          code: cloudShop.code,
-          description: cloudShop.description,
-          address: cloudShop.address,
-          phone: cloudShop.phone,
-          status: cloudShop.status,
-          color: cloudShop.color,
-          createdAt: cloudShop.created_at,
-          updatedAt: cloudShop.updated_at,
-        };
-
-        if (index === -1) {
-          merged.push(shopData);
-        } else {
-          merged[index] = { ...merged[index], ...shopData };
-        }
-      });
-
-      db.saveShops(merged);
-    }
-
-    // Apply users
-    if (cloudData.users && cloudData.users.length > 0) {
-      const localUsers = db.getUsers();
-      const mergedUsers = [...localUsers];
-
-      cloudData.users.forEach((cloudUser: any) => {
-        const index = mergedUsers.findIndex(u => u.id === cloudUser.id);
-
-        let parsedPermissions: any = {};
-        try {
-          if (cloudUser.permissions) {
-            parsedPermissions = typeof cloudUser.permissions === 'string'
-              ? JSON.parse(cloudUser.permissions)
-              : cloudUser.permissions;
-          }
-        } catch (e) {
-          console.warn('Failed to parse permissions for user:', cloudUser.id, e);
-          parsedPermissions = {};
-        }
-
-        let parsedShopIds: string[] = [];
-        try {
-          if (cloudUser.assigned_shop_ids) {
-            parsedShopIds = typeof cloudUser.assigned_shop_ids === 'string'
-              ? JSON.parse(cloudUser.assigned_shop_ids)
-              : cloudUser.assigned_shop_ids;
-          }
-        } catch (e) {
-          console.warn('Failed to parse assigned_shop_ids for user:', cloudUser.id, e);
-          parsedShopIds = [];
-        }
-
-        const userData = {
-          id: cloudUser.id,
-          username: cloudUser.username,
-          name: cloudUser.name,
-          role: cloudUser.role,
-          passwordHash: cloudUser.password_hash,
-          color: cloudUser.color,
-          status: cloudUser.status,
-          assignedShopIds: parsedShopIds,
-          avatarUrl: cloudUser.avatar_url || cloudUser.avatarUrl || null,
-          permissions: parsedPermissions,
-          createdAt: cloudUser.created_at,
-          updatedAt: cloudUser.updated_at,
-        };
-
-        if (index === -1) {
-          mergedUsers.push(userData);
-        } else {
-          mergedUsers[index] = { ...mergedUsers[index], ...userData };
-        }
-      });
-
-      db.saveUsers(mergedUsers);
-    }
-
-    // Apply categories
-    if (cloudData.categories && cloudData.categories.length > 0) {
-      const localCats = db.getCategories();
-      const mergedCats = [...localCats];
-
-      cloudData.categories.forEach((cloudCat: any) => {
-        const index = mergedCats.findIndex(c => c.id === cloudCat.id);
-        const catData = {
-          id: cloudCat.id,
-          shopId: cloudCat.shop_id,
-          name: cloudCat.name,
-          icon: cloudCat.icon,
-          color: cloudCat.color,
-          status: cloudCat.status,
-          createdAt: cloudCat.created_at,
-          updatedAt: cloudCat.updated_at,
-        };
-
-        if (index === -1) {
-          mergedCats.push(catData);
-        } else {
-          mergedCats[index] = { ...mergedCats[index], ...catData };
-        }
-      });
-
-      db.saveCategories(mergedCats);
-    }
-
-    // Apply products
-    if (cloudData.products && cloudData.products.length > 0) {
-      const localProducts = db.getProducts();
-      const mergedProducts = [...localProducts];
-
-      cloudData.products.forEach((cloudProduct: any) => {
-        const index = mergedProducts.findIndex(p => p.id === cloudProduct.id);
-
-        const productImages = (cloudData.productImages || [])
-          .filter((img: any) => img.product_id === cloudProduct.id)
-          .map((img: any) => ({
+    db.batchUpdate(() => {
+      // Pre-group child tables in O(N) instead of O(N^2) .filter() inside loops
+      const productImagesByProductId = new Map<string, any[]>();
+      if (Array.isArray(cloudData.productImages)) {
+        for (const img of cloudData.productImages) {
+          const list = productImagesByProductId.get(img.product_id);
+          const mapped = {
             imageId: img.image_id,
             productId: img.product_id,
             imageOrder: img.image_order,
@@ -316,49 +197,17 @@ export class SyncService {
             syncStatus: img.sync_status,
             createdAt: img.created_at,
             updatedAt: img.updated_at,
-          }));
-
-        const productData = {
-          id: cloudProduct.id,
-          shopId: cloudProduct.shop_id,
-          name: cloudProduct.name,
-          sku: cloudProduct.sku,
-          barcode: cloudProduct.barcode || '',
-          categoryId: cloudProduct.category_id,
-          sellingPrice: cloudProduct.selling_price,
-          proposedSellingPrice: cloudProduct.proposed_selling_price,
-          purchasePrice: cloudProduct.purchase_price,
-          currentStock: cloudProduct.current_stock,
-          minStock: cloudProduct.min_stock,
-          unit: cloudProduct.unit,
-          status: cloudProduct.status,
-          imageUrl: cloudProduct.image_url,
-          images: productImages.length > 0 ? productImages : undefined,
-          createdAt: cloudProduct.created_at,
-          updatedAt: cloudProduct.updated_at,
-        };
-
-        if (index === -1) {
-          mergedProducts.push(productData);
-        } else {
-          mergedProducts[index] = { ...mergedProducts[index], ...productData };
+          };
+          if (list) list.push(mapped);
+          else productImagesByProductId.set(img.product_id, [mapped]);
         }
-      });
+      }
 
-      db.saveProducts(mergedProducts);
-    }
-
-    // Apply sales
-    if (cloudData.sales && cloudData.sales.length > 0) {
-      const localSales = db.getSales();
-      const mergedSales = [...localSales];
-
-      cloudData.sales.forEach((cloudSale: any) => {
-        const index = mergedSales.findIndex(s => s.id === cloudSale.id);
-
-        const saleItems = (cloudData.saleItems || [])
-          .filter((item: any) => item.sale_id === cloudSale.id)
-          .map((item: any) => ({
+      const saleItemsBySaleId = new Map<string, any[]>();
+      if (Array.isArray(cloudData.saleItems)) {
+        for (const item of cloudData.saleItems) {
+          const list = saleItemsBySaleId.get(item.sale_id);
+          const mapped = {
             id: item.id,
             saleId: item.sale_id,
             shopId: item.shop_id,
@@ -370,271 +219,476 @@ export class SyncService {
             quantity: item.quantity,
             discount: item.discount,
             total: item.total,
-            // 🆕 Reference price snapshot from cloud (nullable for legacy rows)
             referencePrice: item.reference_price ?? undefined,
             referenceType: item.reference_type ?? undefined,
-          }));
-
-        const saleData = {
-          id: cloudSale.id,
-          receiptNumber: cloudSale.receipt_number,
-          shopId: cloudSale.shop_id,
-          shopName: cloudSale.shop_name,
-          sellerId: cloudSale.seller_id,
-          sellerName: cloudSale.seller_name,
-          subtotal: cloudSale.subtotal,
-          discount: cloudSale.discount,
-          tax: cloudSale.tax,
-          total: cloudSale.total,
-          costOfGoods: cloudSale.cost_of_goods,
-          grossProfit: cloudSale.gross_profit,
-          paymentMethod: cloudSale.payment_method,
-          amountReceived: cloudSale.amount_received,
-          change: cloudSale.change,
-          status: cloudSale.status,
-          notes: cloudSale.notes,
-          createdAt: cloudSale.created_at,
-          items: saleItems,
-        };
-
-        if (index === -1) {
-          mergedSales.push(saleData);
-        } else {
-          mergedSales[index] = { ...mergedSales[index], ...saleData };
+          };
+          if (list) list.push(mapped);
+          else saleItemsBySaleId.set(item.sale_id, [mapped]);
         }
-      });
+      }
 
-      db.saveSales(mergedSales);
-    }
-
-    // Apply purchases
-    if (cloudData.purchases && cloudData.purchases.length > 0) {
-      const localPurchases = db.getPurchases();
-      const mergedPurchases = [...localPurchases];
-
-      cloudData.purchases.forEach((cloudPurchase: any) => {
-        const index = mergedPurchases.findIndex(p => p.id === cloudPurchase.id);
-
-        const purchaseItems = (cloudData.purchaseItems || [])
-          .filter((item: any) => item.purchase_id === cloudPurchase.id)
-          .map((item: any) => ({
+      const purchaseItemsByPurchaseId = new Map<string, any[]>();
+      if (Array.isArray(cloudData.purchaseItems)) {
+        for (const item of cloudData.purchaseItems) {
+          const list = purchaseItemsByPurchaseId.get(item.purchase_id);
+          const mapped = {
             id: item.id,
             productId: item.product_id,
             productName: item.product_name,
             quantity: item.quantity,
             unitCost: item.unit_cost,
             total: item.total,
-          }));
-
-        const purchaseData = {
-          id: cloudPurchase.id,
-          purchaseNumber: cloudPurchase.purchase_number,
-          shopId: cloudPurchase.shop_id,
-          shopName: cloudPurchase.shop_name,
-          supplierName: cloudPurchase.supplier_name,
-          date: cloudPurchase.date,
-          totalAmount: cloudPurchase.total_amount,
-          paymentStatus: cloudPurchase.payment_status,
-          notes: cloudPurchase.notes,
-          invoiceNumber: cloudPurchase.invoice_number,
-          createdByUserId: cloudPurchase.created_by_user_id,
-          createdByName: cloudPurchase.created_by_name,
-          createdAt: cloudPurchase.created_at,
-          items: purchaseItems,
-        };
-
-        if (index === -1) {
-          mergedPurchases.push(purchaseData);
-        } else {
-          mergedPurchases[index] = { ...mergedPurchases[index], ...purchaseData };
+          };
+          if (list) list.push(mapped);
+          else purchaseItemsByPurchaseId.set(item.purchase_id, [mapped]);
         }
-      });
+      }
 
-      db.savePurchases(mergedPurchases);
-    }
+      // Apply shops
+      if (cloudData.shops && cloudData.shops.length > 0) {
+        const merged = [...db.getShops()];
+        const idxMap = new Map<string, number>();
+        merged.forEach((s, i) => idxMap.set(s.id, i));
 
-    // Apply expenses
-    if (cloudData.expenses && cloudData.expenses.length > 0) {
-      const localExpenses = db.getExpenses();
-      const mergedExpenses = [...localExpenses];
+        cloudData.shops.forEach((cloudShop: any) => {
+          const shopData = {
+            id: cloudShop.id,
+            name: cloudShop.name,
+            code: cloudShop.code,
+            description: cloudShop.description,
+            address: cloudShop.address,
+            phone: cloudShop.phone,
+            status: cloudShop.status,
+            color: cloudShop.color,
+            createdAt: cloudShop.created_at,
+            updatedAt: cloudShop.updated_at,
+          };
+          const index = idxMap.get(cloudShop.id);
+          if (index === undefined) {
+            idxMap.set(cloudShop.id, merged.length);
+            merged.push(shopData);
+          } else {
+            merged[index] = { ...merged[index], ...shopData };
+          }
+        });
 
-      cloudData.expenses.forEach((cloudExpense: any) => {
-        const index = mergedExpenses.findIndex(e => e.id === cloudExpense.id);
-        const expenseData = {
-          id: cloudExpense.id,
-          shopId: cloudExpense.shop_id,
-          shopName: cloudExpense.shop_name,
-          isCompanyExpense: !!cloudExpense.is_company_expense,
-          category: cloudExpense.category,
-          description: cloudExpense.description,
-          title: cloudExpense.title,
-          amount: cloudExpense.amount,
-          paymentMethod: cloudExpense.payment_method,
-          date: cloudExpense.date,
-          reference: cloudExpense.reference,
-          notes: cloudExpense.notes,
-          createdByUserId: cloudExpense.created_by_user_id,
-          createdByName: cloudExpense.created_by_name,
-          createdAt: cloudExpense.created_at,
-        };
+        db.saveShops(merged);
+      }
 
-        if (index === -1) {
-          mergedExpenses.push(expenseData);
-        } else {
-          mergedExpenses[index] = { ...mergedExpenses[index], ...expenseData };
-        }
-      });
+      // Apply users
+      if (cloudData.users && cloudData.users.length > 0) {
+        const mergedUsers = [...db.getUsers()];
+        const idxMap = new Map<string, number>();
+        mergedUsers.forEach((u, i) => idxMap.set(u.id, i));
 
-      db.saveExpenses(mergedExpenses);
-    }
+        cloudData.users.forEach((cloudUser: any) => {
+          let parsedPermissions: any = {};
+          try {
+            if (cloudUser.permissions) {
+              parsedPermissions = typeof cloudUser.permissions === 'string'
+                ? JSON.parse(cloudUser.permissions)
+                : cloudUser.permissions;
+            }
+          } catch (e) {
+            console.warn('Failed to parse permissions for user:', cloudUser.id, e);
+            parsedPermissions = {};
+          }
 
-    // Apply debts
-    if (cloudData.debts && cloudData.debts.length > 0) {
-      const localDebts = db.getDebts();
-      const mergedDebts = [...localDebts];
+          let parsedShopIds: string[] = [];
+          try {
+            if (cloudUser.assigned_shop_ids) {
+              parsedShopIds = typeof cloudUser.assigned_shop_ids === 'string'
+                ? JSON.parse(cloudUser.assigned_shop_ids)
+                : cloudUser.assigned_shop_ids;
+            }
+          } catch (e) {
+            console.warn('Failed to parse assigned_shop_ids for user:', cloudUser.id, e);
+            parsedShopIds = [];
+          }
 
-      cloudData.debts.forEach((cloudDebt: any) => {
-        const index = mergedDebts.findIndex(d => d.id === cloudDebt.id);
-        const debtData = {
-          id: cloudDebt.id,
-          type: cloudDebt.type,
-          debtorName: cloudDebt.debtor_name,
-          productDescription: cloudDebt.product_description,
-          amount: cloudDebt.amount,
-          paidAmount: cloudDebt.paid_amount,
-          remainingAmount: cloudDebt.remaining_amount,
-          payments: [],
-          dueDate: cloudDebt.due_date,
-          contact: cloudDebt.contact,
-          notes: cloudDebt.notes,
-          status: cloudDebt.status,
-          paidAt: cloudDebt.paid_at,
-          paidByUserId: cloudDebt.paid_by_user_id,
-          paidByName: cloudDebt.paid_by_name,
-          paymentNotes: cloudDebt.payment_notes,
-          createdByUserId: cloudDebt.created_by_user_id,
-          createdByName: cloudDebt.created_by_name,
-          shopId: cloudDebt.shop_id,
-          createdAt: cloudDebt.created_at,
-          updatedAt: cloudDebt.updated_at,
-        };
+          const userData = {
+            id: cloudUser.id,
+            username: cloudUser.username,
+            name: cloudUser.name,
+            role: cloudUser.role,
+            passwordHash: cloudUser.password_hash,
+            color: cloudUser.color,
+            status: cloudUser.status,
+            assignedShopIds: parsedShopIds,
+            avatarUrl: cloudUser.avatar_url || cloudUser.avatarUrl || null,
+            permissions: parsedPermissions,
+            createdAt: cloudUser.created_at,
+            updatedAt: cloudUser.updated_at,
+          };
 
-        if (index === -1) {
-          mergedDebts.push(debtData);
-        } else {
-          mergedDebts[index] = { ...mergedDebts[index], ...debtData };
-        }
-      });
+          const index = idxMap.get(cloudUser.id);
+          if (index === undefined) {
+            idxMap.set(cloudUser.id, mergedUsers.length);
+            mergedUsers.push(userData);
+          } else {
+            mergedUsers[index] = { ...mergedUsers[index], ...userData };
+          }
+        });
 
-      db.saveDebts(mergedDebts);
-    }
+        db.saveUsers(mergedUsers);
+      }
 
-    // Apply movements
-    if (cloudData.movements && cloudData.movements.length > 0) {
-      const localMovements = db.getMovements();
-      const mergedMovements = [...localMovements];
+      // Apply categories
+      if (cloudData.categories && cloudData.categories.length > 0) {
+        const mergedCats = [...db.getCategories()];
+        const idxMap = new Map<string, number>();
+        mergedCats.forEach((c, i) => idxMap.set(c.id, i));
 
-      cloudData.movements.forEach((cloudMovement: any) => {
-        const index = mergedMovements.findIndex(m => m.id === cloudMovement.id);
-        const movementData = {
-          id: cloudMovement.id,
-          shopId: cloudMovement.shop_id,
-          shopName: cloudMovement.shop_name,
-          productId: cloudMovement.product_id,
-          productName: cloudMovement.product_name,
-          previousQty: cloudMovement.previous_qty,
-          changeQty: cloudMovement.change_qty,
-          newQty: cloudMovement.new_qty,
-          type: cloudMovement.type,
-          reason: cloudMovement.reason,
-          costValue: cloudMovement.cost_value,
-          referenceId: cloudMovement.reference_id,
-          userId: cloudMovement.user_id,
-          userName: cloudMovement.user_name,
-          createdAt: cloudMovement.created_at,
-        };
+        cloudData.categories.forEach((cloudCat: any) => {
+          const catData = {
+            id: cloudCat.id,
+            shopId: cloudCat.shop_id,
+            name: cloudCat.name,
+            icon: cloudCat.icon,
+            color: cloudCat.color,
+            status: cloudCat.status,
+            createdAt: cloudCat.created_at,
+            updatedAt: cloudCat.updated_at,
+          };
+          const index = idxMap.get(cloudCat.id);
+          if (index === undefined) {
+            idxMap.set(cloudCat.id, mergedCats.length);
+            mergedCats.push(catData);
+          } else {
+            mergedCats[index] = { ...mergedCats[index], ...catData };
+          }
+        });
 
-        if (index === -1) {
-          mergedMovements.push(movementData);
-        } else {
-          mergedMovements[index] = { ...mergedMovements[index], ...movementData };
-        }
-      });
+        db.saveCategories(mergedCats);
+      }
 
-      db.saveMovements(mergedMovements);
-    }
+      // Apply products
+      if (cloudData.products && cloudData.products.length > 0) {
+        const mergedProducts = [...db.getProducts()];
+        const idxMap = new Map<string, number>();
+        mergedProducts.forEach((p, i) => idxMap.set(p.id, i));
 
-    // FIX: Apply sale edit requests
-    if (cloudData.saleEditRequests && cloudData.saleEditRequests.length > 0) {
-      const localRequests = db.getSaleEditRequests();
-      const mergedRequests = [...localRequests];
+        cloudData.products.forEach((cloudProduct: any) => {
+          const productImages = productImagesByProductId.get(cloudProduct.id) || [];
+          const productData = {
+            id: cloudProduct.id,
+            shopId: cloudProduct.shop_id,
+            name: cloudProduct.name,
+            sku: cloudProduct.sku,
+            barcode: cloudProduct.barcode || '',
+            categoryId: cloudProduct.category_id,
+            sellingPrice: cloudProduct.selling_price,
+            proposedSellingPrice: cloudProduct.proposed_selling_price,
+            purchasePrice: cloudProduct.purchase_price,
+            currentStock: cloudProduct.current_stock,
+            minStock: cloudProduct.min_stock,
+            unit: cloudProduct.unit,
+            status: cloudProduct.status,
+            imageUrl: cloudProduct.image_url,
+            images: productImages.length > 0 ? productImages : undefined,
+            createdAt: cloudProduct.created_at,
+            updatedAt: cloudProduct.updated_at,
+          };
 
-      cloudData.saleEditRequests.forEach((cloudRequest: any) => {
-        const index = mergedRequests.findIndex(r => r.id === cloudRequest.id);
+          const index = idxMap.get(cloudProduct.id);
+          if (index === undefined) {
+            idxMap.set(cloudProduct.id, mergedProducts.length);
+            mergedProducts.push(productData);
+          } else {
+            mergedProducts[index] = { ...mergedProducts[index], ...productData };
+          }
+        });
 
-        let parsedOriginalValues = {};
-        let parsedNewValues = {};
+        db.saveProducts(mergedProducts);
+      }
 
-        try {
-          parsedOriginalValues = typeof cloudRequest.original_values === 'string'
-            ? JSON.parse(cloudRequest.original_values)
-            : cloudRequest.original_values;
-        } catch (e) {
-          console.warn('Failed to parse original_values:', e);
-        }
+      // Apply sales
+      if (cloudData.sales && cloudData.sales.length > 0) {
+        const mergedSales = [...db.getSales()];
+        const idxMap = new Map<string, number>();
+        mergedSales.forEach((s, i) => idxMap.set(s.id, i));
 
-        try {
-          parsedNewValues = typeof cloudRequest.new_values === 'string'
-            ? JSON.parse(cloudRequest.new_values)
-            : cloudRequest.new_values;
-        } catch (e) {
-          console.warn('Failed to parse new_values:', e);
-        }
+        cloudData.sales.forEach((cloudSale: any) => {
+          const saleItems = saleItemsBySaleId.get(cloudSale.id) || [];
+          const saleData = {
+            id: cloudSale.id,
+            receiptNumber: cloudSale.receipt_number,
+            shopId: cloudSale.shop_id,
+            shopName: cloudSale.shop_name,
+            sellerId: cloudSale.seller_id,
+            sellerName: cloudSale.seller_name,
+            subtotal: cloudSale.subtotal,
+            discount: cloudSale.discount,
+            tax: cloudSale.tax,
+            total: cloudSale.total,
+            costOfGoods: cloudSale.cost_of_goods,
+            grossProfit: cloudSale.gross_profit,
+            paymentMethod: cloudSale.payment_method,
+            amountReceived: cloudSale.amount_received,
+            change: cloudSale.change,
+            status: cloudSale.status,
+            voidReason: cloudSale.void_reason ?? undefined,
+            voidedAt: cloudSale.voided_at ?? undefined,
+            voidedBy: cloudSale.voided_by ?? undefined,
+            notes: cloudSale.notes,
+            createdAt: cloudSale.created_at,
+            items: saleItems,
+          };
 
-        const requestData = {
-          id: cloudRequest.id,
-          saleId: cloudRequest.sale_id,
-          requestedByUserId: cloudRequest.requested_by_user_id,
-          requestedByName: cloudRequest.requested_by_name,
-          originalValues: parsedOriginalValues,
-          newValues: parsedNewValues,
-          reason: cloudRequest.reason,
-          status: cloudRequest.status,
-          reviewedByUserId: cloudRequest.reviewed_by_user_id,
-          reviewedByName: cloudRequest.reviewed_by_name,
-          reviewNote: cloudRequest.review_note,
-          createdAt: cloudRequest.created_at,
-          reviewedAt: cloudRequest.reviewed_at,
-        };
+          const index = idxMap.get(cloudSale.id);
+          if (index === undefined) {
+            idxMap.set(cloudSale.id, mergedSales.length);
+            mergedSales.push(saleData);
+          } else {
+            mergedSales[index] = { ...mergedSales[index], ...saleData };
+          }
+        });
 
-        if (index === -1) {
-          mergedRequests.push(requestData);
-        } else {
-          mergedRequests[index] = { ...mergedRequests[index], ...requestData };
-        }
-      });
+        db.saveSales(mergedSales);
+      }
 
-      db.saveSaleEditRequests(mergedRequests);
-    }
+      // Apply purchases
+      if (cloudData.purchases && cloudData.purchases.length > 0) {
+        const mergedPurchases = [...db.getPurchases()];
+        const idxMap = new Map<string, number>();
+        mergedPurchases.forEach((p, i) => idxMap.set(p.id, i));
 
-    // Apply settings
-    if (cloudData.settings) {
-      const localSettings = db.getSettings();
-      const mergedSettings = { ...localSettings };
+        cloudData.purchases.forEach((cloudPurchase: any) => {
+          const purchaseItems = purchaseItemsByPurchaseId.get(cloudPurchase.id) || [];
+          const purchaseData = {
+            id: cloudPurchase.id,
+            purchaseNumber: cloudPurchase.purchase_number,
+            shopId: cloudPurchase.shop_id,
+            shopName: cloudPurchase.shop_name,
+            supplierName: cloudPurchase.supplier_name,
+            date: cloudPurchase.date,
+            totalAmount: cloudPurchase.total_amount,
+            paymentStatus: cloudPurchase.payment_status,
+            notes: cloudPurchase.notes,
+            invoiceNumber: cloudPurchase.invoice_number,
+            createdByUserId: cloudPurchase.created_by_user_id,
+            createdByName: cloudPurchase.created_by_name,
+            createdAt: cloudPurchase.created_at,
+            items: purchaseItems,
+          };
 
-      if (cloudData.settings.business_name) mergedSettings.businessName = cloudData.settings.business_name;
-      if (cloudData.settings.tagline) mergedSettings.tagline = cloudData.settings.tagline;
-      if (cloudData.settings.address) mergedSettings.address = cloudData.settings.address;
-      if (cloudData.settings.phone) mergedSettings.phone = cloudData.settings.phone;
-      if (cloudData.settings.email) mergedSettings.email = cloudData.settings.email;
-      if (cloudData.settings.currency_symbol) mergedSettings.currencySymbol = cloudData.settings.currency_symbol;
-      if (cloudData.settings.currency_code) mergedSettings.currencyCode = cloudData.settings.currency_code;
-      if (cloudData.settings.tax_rate_percent !== undefined) mergedSettings.taxRatePercent = cloudData.settings.tax_rate_percent;
-      if (cloudData.settings.enable_tax !== undefined) mergedSettings.enableTax = !!cloudData.settings.enable_tax;
-      if (cloudData.settings.receipt_header_note) mergedSettings.receiptHeaderNote = cloudData.settings.receipt_header_note;
-      if (cloudData.settings.receipt_footer_note) mergedSettings.receiptFooterNote = cloudData.settings.receipt_footer_note;
+          const index = idxMap.get(cloudPurchase.id);
+          if (index === undefined) {
+            idxMap.set(cloudPurchase.id, mergedPurchases.length);
+            mergedPurchases.push(purchaseData);
+          } else {
+            mergedPurchases[index] = { ...mergedPurchases[index], ...purchaseData };
+          }
+        });
 
-      db.saveSettings(mergedSettings);
-    }
+        db.savePurchases(mergedPurchases);
+      }
+
+      // Apply expenses
+      if (cloudData.expenses && cloudData.expenses.length > 0) {
+        const mergedExpenses = [...db.getExpenses()];
+        const idxMap = new Map<string, number>();
+        mergedExpenses.forEach((e, i) => idxMap.set(e.id, i));
+
+        cloudData.expenses.forEach((cloudExpense: any) => {
+          const expenseData = {
+            id: cloudExpense.id,
+            shopId: cloudExpense.shop_id,
+            shopName: cloudExpense.shop_name,
+            isCompanyExpense: !!cloudExpense.is_company_expense,
+            category: cloudExpense.category,
+            description: cloudExpense.description,
+            title: cloudExpense.title,
+            amount: cloudExpense.amount,
+            paymentMethod: cloudExpense.payment_method,
+            date: cloudExpense.date,
+            reference: cloudExpense.reference,
+            notes: cloudExpense.notes,
+            createdByUserId: cloudExpense.created_by_user_id,
+            createdByName: cloudExpense.created_by_name,
+            createdAt: cloudExpense.created_at,
+          };
+
+          const index = idxMap.get(cloudExpense.id);
+          if (index === undefined) {
+            idxMap.set(cloudExpense.id, mergedExpenses.length);
+            mergedExpenses.push(expenseData);
+          } else {
+            mergedExpenses[index] = { ...mergedExpenses[index], ...expenseData };
+          }
+        });
+
+        db.saveExpenses(mergedExpenses);
+      }
+
+      // Apply debts
+      if (cloudData.debts && cloudData.debts.length > 0) {
+        const mergedDebts = [...db.getDebts()];
+        const idxMap = new Map<string, number>();
+        mergedDebts.forEach((d, i) => idxMap.set(d.id, i));
+
+        cloudData.debts.forEach((cloudDebt: any) => {
+          const debtData = {
+            id: cloudDebt.id,
+            type: cloudDebt.type,
+            debtorName: cloudDebt.debtor_name,
+            productDescription: cloudDebt.product_description,
+            amount: cloudDebt.amount,
+            paidAmount: cloudDebt.paid_amount,
+            remainingAmount: cloudDebt.remaining_amount,
+            payments: [],
+            dueDate: cloudDebt.due_date,
+            contact: cloudDebt.contact,
+            notes: cloudDebt.notes,
+            status: cloudDebt.status,
+            paidAt: cloudDebt.paid_at,
+            paidByUserId: cloudDebt.paid_by_user_id,
+            paidByName: cloudDebt.paid_by_name,
+            paymentNotes: cloudDebt.payment_notes,
+            createdByUserId: cloudDebt.created_by_user_id,
+            createdByName: cloudDebt.created_by_name,
+            shopId: cloudDebt.shop_id,
+            createdAt: cloudDebt.created_at,
+            updatedAt: cloudDebt.updated_at,
+          };
+
+          const index = idxMap.get(cloudDebt.id);
+          if (index === undefined) {
+            idxMap.set(cloudDebt.id, mergedDebts.length);
+            mergedDebts.push(debtData);
+          } else {
+            mergedDebts[index] = { ...mergedDebts[index], ...debtData };
+          }
+        });
+
+        db.saveDebts(mergedDebts);
+      }
+
+      // Apply movements
+      if (cloudData.movements && cloudData.movements.length > 0) {
+        const mergedMovements = [...db.getMovements()];
+        const idxMap = new Map<string, number>();
+        mergedMovements.forEach((m, i) => idxMap.set(m.id, i));
+
+        cloudData.movements.forEach((cloudMovement: any) => {
+          const movementData = {
+            id: cloudMovement.id,
+            shopId: cloudMovement.shop_id,
+            shopName: cloudMovement.shop_name,
+            productId: cloudMovement.product_id,
+            productName: cloudMovement.product_name,
+            previousQty: cloudMovement.previous_qty,
+            changeQty: cloudMovement.change_qty,
+            newQty: cloudMovement.new_qty,
+            type: cloudMovement.type,
+            reason: cloudMovement.reason,
+            costValue: cloudMovement.cost_value,
+            referenceId: cloudMovement.reference_id,
+            userId: cloudMovement.user_id,
+            userName: cloudMovement.user_name,
+            createdAt: cloudMovement.created_at,
+          };
+
+          const index = idxMap.get(cloudMovement.id);
+          if (index === undefined) {
+            idxMap.set(cloudMovement.id, mergedMovements.length);
+            mergedMovements.push(movementData);
+          } else {
+            mergedMovements[index] = { ...mergedMovements[index], ...movementData };
+          }
+        });
+
+        db.saveMovements(mergedMovements);
+      }
+
+      // Apply sale edit requests
+      if (cloudData.saleEditRequests && cloudData.saleEditRequests.length > 0) {
+        const mergedRequests = [...db.getSaleEditRequests()];
+        const idxMap = new Map<string, number>();
+        mergedRequests.forEach((r, i) => idxMap.set(r.id, i));
+
+        cloudData.saleEditRequests.forEach((cloudRequest: any) => {
+          const emptyValues = {
+            items: [],
+            total: 0,
+            subtotal: 0,
+            grossProfit: 0,
+            costOfGoods: 0,
+            amountReceived: 0,
+            change: 0,
+          };
+          let parsedOriginalValues = { ...emptyValues };
+          let parsedNewValues = { ...emptyValues };
+
+          try {
+            const rawOrig = typeof cloudRequest.original_values === 'string'
+              ? JSON.parse(cloudRequest.original_values)
+              : cloudRequest.original_values;
+            if (rawOrig && typeof rawOrig === 'object') {
+              parsedOriginalValues = { ...emptyValues, ...rawOrig };
+            }
+          } catch (e) {
+            console.warn('Failed to parse original_values:', e);
+          }
+
+          try {
+            const rawNew = typeof cloudRequest.new_values === 'string'
+              ? JSON.parse(cloudRequest.new_values)
+              : cloudRequest.new_values;
+            if (rawNew && typeof rawNew === 'object') {
+              parsedNewValues = { ...emptyValues, ...rawNew };
+            }
+          } catch (e) {
+            console.warn('Failed to parse new_values:', e);
+          }
+
+          const requestData = {
+            id: cloudRequest.id,
+            saleId: cloudRequest.sale_id,
+            requestedByUserId: cloudRequest.requested_by_user_id,
+            requestedByName: cloudRequest.requested_by_name,
+            originalValues: parsedOriginalValues,
+            newValues: parsedNewValues,
+            reason: cloudRequest.reason,
+            status: cloudRequest.status,
+            reviewedByUserId: cloudRequest.reviewed_by_user_id,
+            reviewedByName: cloudRequest.reviewed_by_name,
+            reviewNote: cloudRequest.review_note,
+            createdAt: cloudRequest.created_at,
+            reviewedAt: cloudRequest.reviewed_at,
+          };
+
+          const index = idxMap.get(cloudRequest.id);
+          if (index === undefined) {
+            idxMap.set(cloudRequest.id, mergedRequests.length);
+            mergedRequests.push(requestData);
+          } else {
+            mergedRequests[index] = { ...mergedRequests[index], ...requestData };
+          }
+        });
+
+        db.saveSaleEditRequests(mergedRequests);
+      }
+
+      // Apply settings
+      if (cloudData.settings) {
+        const localSettings = db.getSettings();
+        const mergedSettings = { ...localSettings };
+
+        if (cloudData.settings.business_name) mergedSettings.businessName = cloudData.settings.business_name;
+        if (cloudData.settings.tagline) mergedSettings.tagline = cloudData.settings.tagline;
+        if (cloudData.settings.address) mergedSettings.address = cloudData.settings.address;
+        if (cloudData.settings.phone) mergedSettings.phone = cloudData.settings.phone;
+        if (cloudData.settings.email) mergedSettings.email = cloudData.settings.email;
+        if (cloudData.settings.currency_symbol) mergedSettings.currencySymbol = cloudData.settings.currency_symbol;
+        if (cloudData.settings.currency_code) mergedSettings.currencyCode = cloudData.settings.currency_code;
+        if (cloudData.settings.tax_rate_percent !== undefined) mergedSettings.taxRatePercent = cloudData.settings.tax_rate_percent;
+        if (cloudData.settings.enable_tax !== undefined) mergedSettings.enableTax = !!cloudData.settings.enable_tax;
+        if (cloudData.settings.receipt_header_note) mergedSettings.receiptHeaderNote = cloudData.settings.receipt_header_note;
+        if (cloudData.settings.receipt_footer_note) mergedSettings.receiptFooterNote = cloudData.settings.receipt_footer_note;
+
+        db.saveSettings(mergedSettings);
+      }
+    });
   }
 }

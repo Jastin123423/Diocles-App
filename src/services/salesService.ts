@@ -259,8 +259,8 @@ export class SalesService {
     voidReason: string,
     currentUser: User
   ): { success: boolean; error?: string } {
-    if (currentUser.role !== 'ADMIN') {
-      return { success: false, error: 'Permission Denied: Only Admin can void a sale.' };
+    if (currentUser.role !== 'ADMIN' && !currentUser.permissions?.canDeleteSales) {
+      return { success: false, error: 'Permission Denied: Only Admin or authorized sellers can void a sale.' };
     }
 
     if (!voidReason?.trim()) {
@@ -352,7 +352,8 @@ export class SalesService {
     saleId: string,
     newItems: CartItemInput[],
     reason: string,
-    currentUser: User
+    currentUser: User,
+    newPaymentMethod?: PaymentMethod
   ): { success: boolean; error?: string; requiresApproval?: boolean } {
     const sales = db.getSales();
     const sale = sales.find(s => s.id === saleId);
@@ -379,9 +380,13 @@ export class SalesService {
         throw new Error(`Product not found: ${itemInput.productId}`);
       }
 
-      const itemTotal = itemInput.quantity * itemInput.unitPrice - (itemInput.discount || 0);
+      const qty = Math.max(0, Number(itemInput.quantity) || 0);
+      const unitPrice = Math.max(0, Number(itemInput.unitPrice) || 0);
+      const discount = Math.max(0, Number(itemInput.discount) || 0);
+
+      const itemTotal = qty * unitPrice - discount;
       newSubtotal += itemTotal;
-      newCostOfGoods += itemInput.quantity * product.purchasePrice;
+      newCostOfGoods += qty * product.purchasePrice;
 
       const referencePrice =
         product.proposedSellingPrice && product.proposedSellingPrice > 0
@@ -399,10 +404,10 @@ export class SalesService {
         productId: product.id,
         productName: product.name,
         sku: product.sku,
-        unitPrice: itemInput.unitPrice,
+        unitPrice,
         purchasePrice: product.purchasePrice,
-        quantity: itemInput.quantity,
-        discount: itemInput.discount || 0,
+        quantity: qty,
+        discount,
         total: Math.max(0, itemTotal),
         referencePrice,
         referenceType,
@@ -411,6 +416,7 @@ export class SalesService {
 
     const newTotal = Number((newSubtotal - sale.discount).toFixed(2));
     const newGrossProfit = Number((newTotal - newCostOfGoods).toFixed(2));
+    const resolvedPaymentMethod: PaymentMethod = newPaymentMethod || sale.paymentMethod;
 
     if (currentUser.role === 'ADMIN') {
       return this.applySaleEdit(sale, {
@@ -421,6 +427,7 @@ export class SalesService {
         grossProfit: newGrossProfit,
         amountReceived: newTotal,
         change: 0,
+        paymentMethod: resolvedPaymentMethod,
       }, currentUser, reason);
     }
 
@@ -437,6 +444,7 @@ export class SalesService {
         costOfGoods: sale.costOfGoods,
         amountReceived: sale.amountReceived,
         change: sale.change,
+        paymentMethod: sale.paymentMethod,
       },
       newValues: {
         items: newSaleItems,
@@ -446,6 +454,7 @@ export class SalesService {
         costOfGoods: Number(newCostOfGoods.toFixed(2)),
         amountReceived: newTotal,
         change: 0,
+        paymentMethod: resolvedPaymentMethod,
       },
       reason,
       status: 'PENDING',
@@ -486,6 +495,7 @@ export class SalesService {
       grossProfit: number;
       amountReceived: number;
       change: number;
+      paymentMethod?: PaymentMethod;
     },
     currentUser: User,
     reason?: string
@@ -520,7 +530,12 @@ export class SalesService {
 
     const saleIndex = sales.findIndex(s => s.id === sale.id);
     if (saleIndex !== -1) {
-      const editNote = `\n[Edited by ${currentUser.name} at ${new Date().toISOString()}${reason ? ` - Reason: ${reason}` : ''}]`;
+      const updatedPaymentMethod: PaymentMethod = newValues.paymentMethod || sale.paymentMethod;
+      const paymentChanged = updatedPaymentMethod !== sale.paymentMethod;
+      const paymentChangeNote = paymentChanged
+        ? ` - Payment: ${sale.paymentMethod} → ${updatedPaymentMethod}`
+        : '';
+      const editNote = `\n[Edited by ${currentUser.name} at ${new Date().toISOString()}${paymentChangeNote}${reason ? ` - Reason: ${reason}` : ''}]`;
       sales[saleIndex] = {
         ...sale,
         items: newValues.items,
@@ -528,6 +543,7 @@ export class SalesService {
         total: newValues.total,
         costOfGoods: newValues.costOfGoods,
         grossProfit: newValues.grossProfit,
+        paymentMethod: updatedPaymentMethod,
         amountReceived: newValues.amountReceived,
         change: newValues.change,
         notes: (sale.notes || '') + editNote,
@@ -549,7 +565,7 @@ export class SalesService {
         userId: currentUser.id,
         userName: currentUser.name,
         action: 'EDIT_SALE',
-        details: `Edited sale ${sale.receiptNumber}${reason ? ` - Reason: ${reason}` : ''}`,
+        details: `Edited sale ${sale.receiptNumber}${paymentChangeNote}${reason ? ` - Reason: ${reason}` : ''}`,
         entityType: 'SALE',
         entityId: sale.id,
         timestamp: new Date().toISOString(),
@@ -691,10 +707,14 @@ export class SalesService {
       const q = options.search.toLowerCase().trim();
       sales = sales.filter(
         s =>
-          s.receiptNumber.toLowerCase().includes(q) ||
-          s.sellerName.toLowerCase().includes(q) ||
+          (s.receiptNumber || '').toLowerCase().includes(q) ||
+          (s.sellerName || '').toLowerCase().includes(q) ||
           (s.shopName && s.shopName.toLowerCase().includes(q)) ||
-          s.items.some(i => i.productName.toLowerCase().includes(q) || i.sku.toLowerCase().includes(q))
+          (s.items || []).some(
+            i =>
+              (i.productName || '').toLowerCase().includes(q) ||
+              (i.sku || '').toLowerCase().includes(q)
+          )
       );
     }
 
