@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { DebtService } from '../../services/debtService';
-import { DebtRecord, DebtType, DebtStatus, DebtPayment } from '../../types';
+import { DebtRecord, DebtType, DebtStatus, DebtPayment, BEEM_SENDERS, DebtReminderLog } from '../../types';
 import { formatCurrency, formatDate, formatDateTime } from '../../utils/formatters';
 import { formatPriceInput, parsePriceInput } from '../../utils/priceInput';
 import {
@@ -31,7 +31,10 @@ import {
   Loader2,
   Archive,
   CircleDot,
+  Send,
+  MessageSquare,
 } from 'lucide-react';
+import { sendDebtReminder, normalizePhone } from '../../services/beemService';
 
 const PAGE_SIZE = 10;
 
@@ -46,7 +49,7 @@ export const DebtManagement: React.FC = () => {
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
 
-  // Pagination — separate counters for ACTIVE and COMPLETED
+  // Pagination
   const [activeVisible, setActiveVisible] = useState(PAGE_SIZE);
   const [completedVisible, setCompletedVisible] = useState(PAGE_SIZE);
   const [loadingActive, setLoadingActive] = useState(false);
@@ -59,6 +62,9 @@ export const DebtManagement: React.FC = () => {
   const [viewingHistoryDebt, setViewingHistoryDebt] = useState<DebtRecord | null>(null);
   const [deletingDebt, setDeletingDebt] = useState<DebtRecord | null>(null);
 
+  // ✅ NEW: sending state per debt id
+  const [sendingDebtId, setSendingDebtId] = useState<string | null>(null);
+
   // Form State (Create / Edit)
   const [formType, setFormType] = useState<DebtType>('WE_DEMAND');
   const [formName, setFormName] = useState('');
@@ -67,6 +73,7 @@ export const DebtManagement: React.FC = () => {
   const [formDueDate, setFormDueDate] = useState('');
   const [formContact, setFormContact] = useState('');
   const [formNotes, setFormNotes] = useState('');
+  const [formSender, setFormSender] = useState<string>(''); // ✅ NEW
 
   // Payment Form State
   const [paymentAmountInput, setPaymentAmountInput] = useState<string>('');
@@ -74,19 +81,11 @@ export const DebtManagement: React.FC = () => {
   const [paymentNote, setPaymentNote] = useState('');
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10));
 
-  // Compute live debts (FILTERED BY USER)
-  const debts = useMemo(() => {
-    return DebtService.getAllDebts(currentUser);
-  }, [dbState.debts, currentUser]);
+  // Compute live debts
+  const debts = useMemo(() => DebtService.getAllDebts(currentUser), [dbState.debts, currentUser]);
+  const summary = useMemo(() => DebtService.getSummary(currentUser), [dbState.debts, currentUser]);
 
-  // Compute summary metrics (FILTERED BY USER)
-  const summary = useMemo(() => {
-    return DebtService.getSummary(currentUser);
-  }, [dbState.debts, currentUser]);
-
-  // ─────────────────────────────────────────────────────────────
-  // 1) FILTER (type, status, search, date) — UNCHANGED behavior
-  // ─────────────────────────────────────────────────────────────
+  // Filter
   const filteredDebts = useMemo(() => {
     return debts.filter(d => {
       if (activeTypeTab !== 'ALL' && d.type !== activeTypeTab) return false;
@@ -114,26 +113,15 @@ export const DebtManagement: React.FC = () => {
     });
   }, [debts, activeTypeTab, statusFilter, startDate, endDate, searchQuery]);
 
-  // ─────────────────────────────────────────────────────────────
-  // 2) SPLIT — Active vs Completed
-  //    Active = everything NOT fully paid (PENDING, DUE_TODAY, OVERDUE, PARTIALLY_PAID)
-  //    Completed = PAID (and also CANCELLED/ARCHIVED, so they don't clutter Active)
-  // ─────────────────────────────────────────────────────────────
+  // Split Active vs Completed
   const activeDebts = useMemo(() => {
     return filteredDebts
       .filter(d => d.status !== 'PAID' && d.status !== 'CANCELLED' && d.status !== 'ARCHIVED')
       .sort((a, b) => {
-        // Overdue first, then due today, then partially paid, then pending
-        const order: Record<string, number> = {
-          OVERDUE: 0,
-          DUE_TODAY: 1,
-          PARTIALLY_PAID: 2,
-          PENDING: 3,
-        };
+        const order: Record<string, number> = { OVERDUE: 0, DUE_TODAY: 1, PARTIALLY_PAID: 2, PENDING: 3 };
         const oa = order[a.status] ?? 99;
         const ob = order[b.status] ?? 99;
         if (oa !== ob) return oa - ob;
-        // Within same status: newest first
         return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       });
   }, [filteredDebts]);
@@ -141,19 +129,14 @@ export const DebtManagement: React.FC = () => {
   const completedDebts = useMemo(() => {
     return filteredDebts
       .filter(d => d.status === 'PAID' || d.status === 'CANCELLED' || d.status === 'ARCHIVED')
-      .sort((a, b) => {
-        // Newest completed first
-        return new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime();
-      });
+      .sort((a, b) => new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime());
   }, [filteredDebts]);
 
-  // Reset pagination when filters change
   useEffect(() => {
     setActiveVisible(PAGE_SIZE);
     setCompletedVisible(PAGE_SIZE);
   }, [activeTypeTab, statusFilter, searchQuery, startDate, endDate]);
 
-  // Visible slices
   const visibleActive = activeDebts.slice(0, activeVisible);
   const visibleCompleted = completedDebts.slice(0, completedVisible);
 
@@ -164,24 +147,16 @@ export const DebtManagement: React.FC = () => {
 
   const handleSeeMoreActive = () => {
     setLoadingActive(true);
-    setTimeout(() => {
-      setActiveVisible(prev => prev + PAGE_SIZE);
-      setLoadingActive(false);
-    }, 300);
+    setTimeout(() => { setActiveVisible(p => p + PAGE_SIZE); setLoadingActive(false); }, 300);
   };
-
   const handleSeeMoreCompleted = () => {
     setLoadingCompleted(true);
-    setTimeout(() => {
-      setCompletedVisible(prev => prev + PAGE_SIZE);
-      setLoadingCompleted(false);
-    }, 300);
+    setTimeout(() => { setCompletedVisible(p => p + PAGE_SIZE); setLoadingCompleted(false); }, 300);
   };
-
   const handleSeeLessActive = () => setActiveVisible(PAGE_SIZE);
   const handleSeeLessCompleted = () => setCompletedVisible(PAGE_SIZE);
 
-  // Open Create Modal
+  // ─── Create / Edit modal openers ─────────────────────────
   const openCreateModal = (type: DebtType = 'WE_DEMAND') => {
     setEditingDebt(null);
     setFormType(type);
@@ -191,10 +166,10 @@ export const DebtManagement: React.FC = () => {
     setFormDueDate('');
     setFormContact('');
     setFormNotes('');
+    setFormSender(type === 'WE_DEMAND' ? BEEM_SENDERS[0] : '');
     setIsCreateModalOpen(true);
   };
 
-  // Open Edit Modal
   const openEditModal = (debt: DebtRecord) => {
     setEditingDebt(debt);
     setFormType(debt.type);
@@ -204,10 +179,10 @@ export const DebtManagement: React.FC = () => {
     setFormDueDate(debt.dueDate ? debt.dueDate.slice(0, 10) : '');
     setFormContact(debt.contact || '');
     setFormNotes(debt.notes || '');
+    setFormSender((debt as any).preferredSender || (debt.type === 'WE_DEMAND' ? BEEM_SENDERS[0] : ''));
     setIsCreateModalOpen(true);
   };
 
-  // Open Payment Modal
   const openPaymentModal = (debt: DebtRecord) => {
     setPayingDebt(debt);
     const remaining = debt.remainingAmount !== undefined ? debt.remainingAmount : (debt.status === 'PAID' ? 0 : debt.amount);
@@ -217,7 +192,7 @@ export const DebtManagement: React.FC = () => {
     setPaymentDate(new Date().toISOString().slice(0, 10));
   };
 
-  // Handle Form Submit (Create / Edit)
+  // ─── Save debt ────────────────────────────────────────────
   const handleSaveDebt = (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
@@ -226,17 +201,19 @@ export const DebtManagement: React.FC = () => {
       addToast({ type: 'error', title: 'Tafadhali weka jina / Name is required' });
       return;
     }
-
     const amt = parsePriceInput(formAmount);
     if (isNaN(amt) || amt <= 0) {
       addToast({ type: 'error', title: 'Weka kiasi sahihi / Enter a valid amount' });
+      return;
+    }
+    if (formType === 'WE_DEMAND' && !formSender) {
+      addToast({ type: 'error', title: 'Chagua Sender wa Beem kwa deni la Tunadai' });
       return;
     }
 
     if (editingDebt) {
       const currentPaid = editingDebt.paidAmount || 0;
       const newRemaining = Math.max(0, amt - currentPaid);
-
       DebtService.updateDebt(
         editingDebt.id,
         {
@@ -246,9 +223,10 @@ export const DebtManagement: React.FC = () => {
           amount: amt,
           paidAmount: currentPaid,
           remainingAmount: newRemaining,
-          dueDate: formDueDate ? formDueDate : undefined,
+          dueDate: formDueDate || undefined,
           contact: formContact.trim() || undefined,
           notes: formNotes.trim() || undefined,
+          preferredSender: formType === 'WE_DEMAND' ? formSender : undefined,
           status:
             newRemaining <= 0
               ? 'PAID'
@@ -261,10 +239,9 @@ export const DebtManagement: React.FC = () => {
                   remainingAmount: newRemaining,
                   dueDate: formDueDate,
                 }),
-        },
+        } as any,
         currentUser
       );
-
       addToast({
         type: 'success',
         title: 'Deni Limesasishwa / Debt Updated',
@@ -277,19 +254,16 @@ export const DebtManagement: React.FC = () => {
           debtorName: formName.trim(),
           productDescription: formProduct.trim() || undefined,
           amount: amt,
-          dueDate: formDueDate ? formDueDate : undefined,
+          dueDate: formDueDate || undefined,
           contact: formContact.trim() || undefined,
           notes: formNotes.trim() || undefined,
-        },
+          preferredSender: formType === 'WE_DEMAND' ? formSender : undefined,
+        } as any,
         currentUser
       );
-
       addToast({
         type: 'success',
-        title:
-          formType === 'WE_DEMAND'
-            ? 'Deni la Mteja Limehifadhiwa'
-            : 'Deni la Kampuni Limehifadhiwa',
+        title: formType === 'WE_DEMAND' ? 'Deni la Mteja Limehifadhiwa' : 'Deni la Kampuni Limehifadhiwa',
         description: `Rekodi ya ${formName} (${formatCurrency(amt, settings.currencySymbol)}) imehifadhiwa.`,
       });
     }
@@ -298,21 +272,16 @@ export const DebtManagement: React.FC = () => {
     setEditingDebt(null);
   };
 
-  // Handle Recording Payment
+  // ─── Payment ──────────────────────────────────────────────
   const handleConfirmPayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!payingDebt || !currentUser) return;
 
     const paymentAmt = parsePriceInput(paymentAmountInput);
     if (isNaN(paymentAmt) || paymentAmt <= 0) {
-      addToast({
-        type: 'error',
-        title: 'Kiasi Batili',
-        description: 'Tafadhali weka kiasi halali cha malipo.',
-      });
+      addToast({ type: 'error', title: 'Kiasi Batili', description: 'Tafadhali weka kiasi halali cha malipo.' });
       return;
     }
-
     const currentRemaining =
       payingDebt.remainingAmount !== undefined
         ? payingDebt.remainingAmount
@@ -322,57 +291,36 @@ export const DebtManagement: React.FC = () => {
       addToast({
         type: 'error',
         title: 'Kiasi Kimezidi Salio',
-        description: `Kiasi ulichoweka (${formatCurrency(
-          paymentAmt,
-          settings.currencySymbol
-        )}) kinazidi salio lililobaki (${formatCurrency(
-          currentRemaining,
-          settings.currencySymbol
-        )}).`,
+        description: `Kiasi (${formatCurrency(paymentAmt, settings.currencySymbol)}) kinazidi salio (${formatCurrency(currentRemaining, settings.currencySymbol)}).`,
       });
       return;
     }
 
     const res = DebtService.recordPayment(payingDebt.id, paymentAmt, currentUser, {
-      paymentDate,
-      paymentMethod,
-      notes: paymentNote,
+      paymentDate, paymentMethod, notes: paymentNote,
     });
 
     if (res.success && res.debt) {
       const remainingAfter = res.debt.remainingAmount ?? 0;
       const isComplete = remainingAfter <= 0;
-
       addToast({
         type: 'success',
         title: isComplete ? 'Malipo Yamekamilika! 🎉' : 'Malipo ya Awamu Yamepokelewa',
         description: isComplete
-          ? `Deni la ${payingDebt.debtorName} limelipwa kikamilifu (${formatCurrency(
-              payingDebt.amount,
-              settings.currencySymbol
-            )}).`
-          : `Imelipwa ${formatCurrency(paymentAmt, settings.currencySymbol)}. Baki iliyobaki: ${formatCurrency(
-              remainingAfter,
-              settings.currencySymbol
-            )}.`,
+          ? `Deni la ${payingDebt.debtorName} limelipwa kikamilifu.`
+          : `Imelipwa ${formatCurrency(paymentAmt, settings.currencySymbol)}. Baki: ${formatCurrency(remainingAfter, settings.currencySymbol)}.`,
       });
-
       setPayingDebt(null);
       setPaymentAmountInput('');
       setPaymentNote('');
     } else {
-      addToast({
-        type: 'error',
-        title: 'Hitilafu ya Malipo',
-        description: res.error || 'Imeshindikana kurekodi malipo.',
-      });
+      addToast({ type: 'error', title: 'Hitilafu ya Malipo', description: res.error || 'Imeshindikana kurekodi malipo.' });
     }
   };
 
-  // Handle Delete - Admin only
+  // ─── Delete (Admin only) ──────────────────────────────────
   const handleConfirmDelete = () => {
     if (!deletingDebt || !currentUser) return;
-
     if (currentUser.role !== 'ADMIN') {
       addToast({
         type: 'error',
@@ -382,9 +330,7 @@ export const DebtManagement: React.FC = () => {
       setDeletingDebt(null);
       return;
     }
-
     const result = DebtService.deleteDebt(deletingDebt.id, currentUser);
-
     if (result) {
       addToast({
         type: 'success',
@@ -392,19 +338,84 @@ export const DebtManagement: React.FC = () => {
         description: `Rekodi ya ${deletingDebt.debtorName} imefutwa kwa mafanikio.`,
       });
     } else {
-      addToast({
-        type: 'error',
-        title: 'Imeshindikana Kufuta',
-        description: 'Rekodi ya deni haikupatikana au imeshindikana kufutwa.',
-      });
+      addToast({ type: 'error', title: 'Imeshindikana Kufuta', description: 'Rekodi haikupatikana.' });
     }
-
     setDeletingDebt(null);
   };
 
-  // ─────────────────────────────────────────────────────────────
-  // ROW RENDERER (shared for active + completed)
-  // ─────────────────────────────────────────────────────────────
+  // ─────────────────────────────────────────────────────────
+  // ✅ NEW: Send reminder
+  // ─────────────────────────────────────────────────────────
+  const handleSendReminder = async (debt: DebtRecord) => {
+    if (!currentUser) return;
+    if (debt.type !== 'WE_DEMAND') {
+      addToast({
+        type: 'info',
+        title: 'Vikumbusho ni vya Tunadai tu',
+        description: 'Unaweza kutuma vikumbusho kwa madeni unayodai (Tunadai) tu.',
+      });
+      return;
+    }
+    if (!debt.contact || !normalizePhone(debt.contact)) {
+      addToast({ type: 'error', title: 'Hakuna Namba ya Simu', description: 'Ongeza namba ya simu kwenye deni hili kwanza.' });
+      return;
+    }
+    const sender = (debt as any).preferredSender as string | undefined;
+    if (!sender) {
+      addToast({ type: 'error', title: 'Sender Hajachaguliwa', description: 'Hariri deni na uchague sender wa Beem kwanza.' });
+      return;
+    }
+    const remaining =
+      debt.remainingAmount !== undefined ? debt.remainingAmount : Math.max(0, debt.amount - (debt.paidAmount || 0));
+    if (remaining <= 0) {
+      addToast({ type: 'info', title: 'Deni Limelipwa', description: 'Hakuna haja ya vikumbusho.' });
+      return;
+    }
+
+    setSendingDebtId(debt.id);
+    try {
+      const result = await sendDebtReminder(debt, {
+        currencySymbol: settings.currencySymbol,
+        sentById: currentUser.id,
+      });
+
+      const log: DebtReminderLog | undefined = result.log
+        ? { ...result.log, sentBy: currentUser.id || '' }
+        : undefined;
+
+      if (log) {
+        const existing = (debt as any).reminders as DebtReminderLog[] | undefined;
+        DebtService.updateDebt(
+          debt.id,
+          {
+            reminders: [...(existing || []), log],
+            lastReminderSentAt: log.sentAt,
+          } as any,
+          currentUser
+        );
+      }
+
+      if (result.success) {
+        addToast({
+          type: 'success',
+          title: 'Ujumbe Umetumwa ✅',
+          description: `Vikumbusho kwa ${debt.debtorName} (${debt.contact}) vimetumwa kupitia "${sender}".`,
+        });
+      } else {
+        addToast({
+          type: 'error',
+          title: 'Imeshindikana Kutuma',
+          description: result.error || 'Hitilafu ya Beem API.',
+        });
+      }
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Hitilafu ya Mtandao', description: err?.message || 'Imeshindikana kuwasiliana na Beem.' });
+    } finally {
+      setSendingDebtId(null);
+    }
+  };
+
+  // ─── Row renderer ────────────────────────────────────────
   const renderDebtRow = (debt: DebtRecord) => {
     const isPaid = debt.status === 'PAID';
     const isPartiallyPaid = debt.status === 'PARTIALLY_PAID';
@@ -413,21 +424,18 @@ export const DebtManagement: React.FC = () => {
     const overdueDays = isOverdue ? DebtService.getOverdueDays(debt.dueDate) : 0;
     const paidAmount = debt.paidAmount || (isPaid ? debt.amount : 0);
     const remainingAmount =
-      debt.remainingAmount !== undefined
-        ? debt.remainingAmount
-        : isPaid
-        ? 0
-        : Math.max(0, debt.amount - paidAmount);
+      debt.remainingAmount !== undefined ? debt.remainingAmount : isPaid ? 0 : Math.max(0, debt.amount - paidAmount);
     const paymentsCount = debt.payments?.length || (paidAmount > 0 ? 1 : 0);
     const isAdmin = currentUser?.role === 'ADMIN';
 
+    const sender = (debt as any).preferredSender as string | undefined;
+    const lastReminder = (debt as any).lastReminderSentAt as string | undefined;
+    const isSending = sendingDebtId === debt.id;
+    const hasPhone = !!debt.contact && !!normalizePhone(debt.contact);
+    const canSend = debt.type === 'WE_DEMAND' && !isPaid && remainingAmount > 0 && hasPhone && !!sender;
+
     return (
-      <tr
-        key={debt.id}
-        className={`hover:bg-slate-850/60 transition ${
-          isOverdue && !isPaid ? 'bg-rose-950/10' : ''
-        }`}
-      >
+      <tr key={debt.id} className={`hover:bg-slate-850/60 transition ${isOverdue && !isPaid ? 'bg-rose-950/10' : ''}`}>
         {/* Type */}
         <td className="py-3.5 px-4 whitespace-nowrap">
           {debt.type === 'WE_DEMAND' ? (
@@ -441,27 +449,35 @@ export const DebtManagement: React.FC = () => {
           )}
         </td>
 
-        {/* Debtor Name */}
+        {/* Debtor Name + sender badge + last reminder */}
         <td className="py-3.5 px-4 font-semibold text-white">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <span>{debt.debtorName}</span>
+            {sender && debt.type === 'WE_DEMAND' && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-blue-500/10 text-blue-300 border border-blue-500/20 text-[9px] font-semibold">
+                <MessageSquare className="w-2.5 h-2.5" /> {sender}
+              </span>
+            )}
           </div>
           {debt.contact && (
             <div className="flex items-center gap-1 font-mono text-[11px] text-slate-400 font-normal mt-0.5">
               <Phone className="w-3 h-3 text-slate-500" />
               <span>{debt.contact}</span>
+              {!hasPhone && <span className="text-rose-400 text-[9px] ml-1">(batili)</span>}
+            </div>
+          )}
+          {lastReminder && (
+            <div className="flex items-center gap-1 text-[10px] text-slate-500 font-normal mt-0.5">
+              <Send className="w-2.5 h-2.5 text-blue-400" />
+              <span>Mwisho: {formatDateTime(lastReminder)}</span>
             </div>
           )}
         </td>
 
-        {/* Product / Description */}
+        {/* Product */}
         <td className="py-3.5 px-4 text-slate-300">
-          <div className="font-medium max-w-xs truncate">
-            {debt.productDescription || '—'}
-          </div>
-          {debt.notes && (
-            <div className="text-[10px] text-slate-500 truncate max-w-xs">{debt.notes}</div>
-          )}
+          <div className="font-medium max-w-xs truncate">{debt.productDescription || '—'}</div>
+          {debt.notes && <div className="text-[10px] text-slate-500 truncate max-w-xs">{debt.notes}</div>}
         </td>
 
         {/* Total */}
@@ -491,13 +507,7 @@ export const DebtManagement: React.FC = () => {
               <Check className="w-3.5 h-3.5" /> 0 (Hakuna Deni)
             </span>
           ) : (
-            <span
-              className={
-                debt.type === 'WE_DEMAND'
-                  ? 'text-emerald-300 font-extrabold'
-                  : 'text-amber-300 font-extrabold'
-              }
-            >
+            <span className={debt.type === 'WE_DEMAND' ? 'text-emerald-300 font-extrabold' : 'text-amber-300 font-extrabold'}>
               {formatCurrency(remainingAmount, settings.currencySymbol)}
             </span>
           )}
@@ -544,7 +554,7 @@ export const DebtManagement: React.FC = () => {
             </span>
           ) : (
             <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-semibold">
-              Inasubiri (Pending)
+              Inasubiri
             </span>
           )}
         </td>
@@ -556,14 +566,32 @@ export const DebtManagement: React.FC = () => {
               <button
                 onClick={() => openPaymentModal(debt)}
                 className={`px-2.5 py-1.5 rounded text-white font-bold text-xs flex items-center gap-1 shadow-sm transition ${
-                  debt.type === 'WE_DEMAND'
-                    ? 'bg-emerald-600 hover:bg-emerald-500'
-                    : 'bg-amber-600 hover:bg-amber-500'
+                  debt.type === 'WE_DEMAND' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-amber-600 hover:bg-amber-500'
                 }`}
                 title="Weka malipo ya deni hili"
               >
                 <DollarSign className="w-3.5 h-3.5" />
                 <span>Lipa</span>
+              </button>
+            )}
+
+            {/* ✅ Send reminder icon — WE_DEMAND only */}
+            {debt.type === 'WE_DEMAND' && !isPaid && (
+              <button
+                onClick={() => handleSendReminder(debt)}
+                disabled={!canSend || isSending}
+                className="p-1.5 rounded bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white disabled:opacity-40 disabled:cursor-not-allowed transition"
+                title={
+                  !hasPhone
+                    ? 'Hakuna namba ya simu'
+                    : !sender
+                    ? 'Chagua sender kwanza'
+                    : isSending
+                    ? 'Inatuma...'
+                    : 'Tuma ujumbe wa kikumbusho'
+                }
+              >
+                {isSending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
               </button>
             )}
 
@@ -600,9 +628,6 @@ export const DebtManagement: React.FC = () => {
     );
   };
 
-  // ─────────────────────────────────────────────────────────────
-  // TABLE HEADER (shared)
-  // ─────────────────────────────────────────────────────────────
   const renderTableHead = () => (
     <thead>
       <tr className="border-b border-slate-800 bg-slate-950/80 text-slate-400 font-semibold uppercase text-[10px] tracking-wider">
@@ -611,20 +636,17 @@ export const DebtManagement: React.FC = () => {
         <th className="py-3 px-4">Bidhaa / Maelezo</th>
         <th className="py-3 px-4">Jumla ya Deni</th>
         <th className="py-3 px-4">Kiasi Kilicholipwa</th>
-        <th className="py-3 px-4">Salio Lililobaki (Remained)</th>
+        <th className="py-3 px-4">Salio Lililobaki</th>
         <th className="py-3 px-4">Tarehe ya Kulipa</th>
-        <th className="py-3 px-4">Hali (Status)</th>
-        <th className="py-3 px-4 text-right">Vitendo (Actions)</th>
+        <th className="py-3 px-4">Hali</th>
+        <th className="py-3 px-4 text-right">Vitendo</th>
       </tr>
     </thead>
   );
 
   return (
-    <div
-      id="debt-management-page"
-      className="flex-1 flex flex-col h-full overflow-hidden bg-slate-950 text-slate-100"
-    >
-      {/* Top Header */}
+    <div id="debt-management-page" className="flex-1 flex flex-col h-full overflow-hidden bg-slate-950 text-slate-100">
+      {/* Header */}
       <header className="p-4 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
           <div className="flex items-center gap-2">
@@ -634,9 +656,7 @@ export const DebtManagement: React.FC = () => {
             <div>
               <h1 className="text-base font-bold text-white flex items-center gap-2">
                 Usimamizi wa Madeni (Debt Ledger)
-                <span className="text-xs font-normal text-slate-400">
-                  / Partial & Full Settlements
-                </span>
+                <span className="text-xs font-normal text-slate-400">/ Partial & Full Settlements</span>
               </h1>
               <p className="text-xs text-slate-400">
                 Daftari huru la kurekodi wanaotudai (Tunadai) na tunaowadai (Wanatudai)
@@ -663,36 +683,29 @@ export const DebtManagement: React.FC = () => {
         </div>
       </header>
 
-      {/* Main Content */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {/* SUMMARY KPI CARDS (unchanged) */}
+        {/* Summary KPI cards */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* WE DEMAND */}
-          <div className="bg-slate-900/80 border border-emerald-500/30 rounded-xl p-4 shadow-sm relative overflow-hidden">
+          <div className="bg-slate-900/80 border border-emerald-500/30 rounded-xl p-4 shadow-sm">
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2 text-emerald-400 font-bold text-sm">
                 <ArrowDownLeft className="w-4 h-4" />
                 <span>Tunadai / We Demand</span>
-                <span className="text-[11px] font-normal text-slate-400">
-                  (Wateja wanaotudai pesa)
-                </span>
+                <span className="text-[11px] font-normal text-slate-400">(Wateja wanaotudai pesa)</span>
               </div>
               <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[10px] font-mono font-bold">
                 {summary.weDemand.totalCount} Rekodi
               </span>
             </div>
-
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
-                <div className="text-[10px] text-slate-400 font-medium uppercase">
-                  Kiasi Kinachodaiwa
-                </div>
+                <div className="text-[10px] text-slate-400 font-medium uppercase">Kiasi Kinachodaiwa</div>
                 <div className="text-sm sm:text-base font-bold font-mono text-emerald-400 mt-0.5">
                   {formatCurrency(summary.weDemand.totalOutstanding, settings.currencySymbol)}
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">Salio lililobaki</div>
               </div>
-
               <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[10px] text-amber-400 font-medium uppercase flex items-center gap-1">
                   <Clock className="w-3 h-3" /> Kulipwa Leo
@@ -700,11 +713,8 @@ export const DebtManagement: React.FC = () => {
                 <div className="text-sm sm:text-base font-bold font-mono text-amber-300 mt-0.5">
                   {formatCurrency(summary.weDemand.dueTodayAmount, settings.currencySymbol)}
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
-                  {summary.weDemand.dueTodayCount} wateja
-                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">{summary.weDemand.dueTodayCount} wateja</div>
               </div>
-
               <div className="bg-slate-950/80 border border-rose-900/40 rounded-lg p-2.5 bg-rose-950/10">
                 <div className="text-[10px] text-rose-400 font-medium uppercase flex items-center gap-1">
                   <AlertTriangle className="w-3 h-3" /> Zimechelewa
@@ -712,11 +722,8 @@ export const DebtManagement: React.FC = () => {
                 <div className="text-sm sm:text-base font-bold font-mono text-rose-400 mt-0.5">
                   {formatCurrency(summary.weDemand.overdueAmount, settings.currencySymbol)}
                 </div>
-                <div className="text-[10px] text-rose-300/70 mt-0.5">
-                  {summary.weDemand.overdueCount} zimepitiliza
-                </div>
+                <div className="text-[10px] text-rose-300/70 mt-0.5">{summary.weDemand.overdueCount} zimepitiliza</div>
               </div>
-
               <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[10px] text-slate-400 font-medium uppercase flex items-center gap-1">
                   <CheckCircle2 className="w-3 h-3 text-emerald-400" /> Zimelipwa
@@ -724,39 +731,31 @@ export const DebtManagement: React.FC = () => {
                 <div className="text-sm sm:text-base font-bold font-mono text-slate-300 mt-0.5">
                   {formatCurrency(summary.weDemand.paidAmount, settings.currencySymbol)}
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
-                  {summary.weDemand.paidCount} zimekamilika
-                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">{summary.weDemand.paidCount} zimekamilika</div>
               </div>
             </div>
           </div>
 
           {/* THEY DEMAND */}
-          <div className="bg-slate-900/80 border border-amber-500/30 rounded-xl p-4 shadow-sm relative overflow-hidden">
+          <div className="bg-slate-900/80 border border-amber-500/30 rounded-xl p-4 shadow-sm">
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2 text-amber-400 font-bold text-sm">
                 <ArrowUpRight className="w-4 h-4" />
                 <span>Wanatudai / They Demand Us</span>
-                <span className="text-[11px] font-normal text-slate-400">
-                  (Watoa huduma tunaowadai pesa)
-                </span>
+                <span className="text-[11px] font-normal text-slate-400">(Watoa huduma tunaowadai pesa)</span>
               </div>
               <span className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 text-[10px] font-mono font-bold">
                 {summary.theyDemand.totalCount} Rekodi
               </span>
             </div>
-
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
-                <div className="text-[10px] text-slate-400 font-medium uppercase">
-                  Kiasi Wanachotudai
-                </div>
+                <div className="text-[10px] text-slate-400 font-medium uppercase">Kiasi Wanachotudai</div>
                 <div className="text-sm sm:text-base font-bold font-mono text-amber-400 mt-0.5">
                   {formatCurrency(summary.theyDemand.totalOutstanding, settings.currencySymbol)}
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">Madeni yetu</div>
               </div>
-
               <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[10px] text-amber-400 font-medium uppercase flex items-center gap-1">
                   <Clock className="w-3 h-3" /> Kulipa Leo
@@ -764,11 +763,8 @@ export const DebtManagement: React.FC = () => {
                 <div className="text-sm sm:text-base font-bold font-mono text-amber-300 mt-0.5">
                   {formatCurrency(summary.theyDemand.dueTodayAmount, settings.currencySymbol)}
                 </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
-                  {summary.theyDemand.dueTodayCount} watoa huduma
-                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">{summary.theyDemand.dueTodayCount} watoa huduma</div>
               </div>
-
               <div className="bg-slate-950/80 border border-rose-900/40 rounded-lg p-2.5 bg-rose-950/10">
                 <div className="text-[10px] text-rose-400 font-medium uppercase flex items-center gap-1">
                   <AlertTriangle className="w-3 h-3" /> Zimechelewa
@@ -776,11 +772,8 @@ export const DebtManagement: React.FC = () => {
                 <div className="text-sm sm:text-base font-bold font-mono text-rose-400 mt-0.5">
                   {formatCurrency(summary.theyDemand.overdueAmount, settings.currencySymbol)}
                 </div>
-                <div className="text-[10px] text-rose-300/70 mt-0.5">
-                  {summary.theyDemand.overdueCount} zimepitiliza
-                </div>
+                <div className="text-[10px] text-rose-300/70 mt-0.5">{summary.theyDemand.overdueCount} zimepitiliza</div>
               </div>
-
               <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5">
                 <div className="text-[10px] text-slate-400 font-medium uppercase flex items-center gap-1">
                   <CheckCircle2 className="w-3 h-3 text-emerald-400" /> Tumeshalipa
@@ -788,49 +781,33 @@ export const DebtManagement: React.FC = () => {
                 <div className="text-sm sm:text-base font-bold font-mono text-slate-300 mt-0.5">
                   {formatCurrency(summary.theyDemand.paidAmount, settings.currencySymbol)}
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">
-                  {summary.theyDemand.paidCount} zimekamilika
-                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">{summary.theyDemand.paidCount} zimekamilika</div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* CONTROLS & FILTER BAR (unchanged) */}
+        {/* Filters */}
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-1.5 p-1 bg-slate-950 rounded-lg border border-slate-800 text-xs">
               <button
                 onClick={() => setActiveTypeTab('ALL')}
-                className={`px-3 py-1.5 rounded-md font-medium transition ${
-                  activeTypeTab === 'ALL'
-                    ? 'bg-slate-800 text-white shadow-xs'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                className={`px-3 py-1.5 rounded-md font-medium transition ${activeTypeTab === 'ALL' ? 'bg-slate-800 text-white shadow-xs' : 'text-slate-400 hover:text-white'}`}
               >
                 Madeni Yote ({debts.length})
               </button>
               <button
                 onClick={() => setActiveTypeTab('WE_DEMAND')}
-                className={`px-3 py-1.5 rounded-md font-medium flex items-center gap-1.5 transition ${
-                  activeTypeTab === 'WE_DEMAND'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-emerald-400 hover:bg-slate-900'
-                }`}
+                className={`px-3 py-1.5 rounded-md font-medium flex items-center gap-1.5 transition ${activeTypeTab === 'WE_DEMAND' ? 'bg-emerald-600 text-white shadow-xs' : 'text-emerald-400 hover:bg-slate-900'}`}
               >
-                <ArrowDownLeft className="w-3.5 h-3.5" />
-                Tunadai ({summary.weDemand.totalCount})
+                <ArrowDownLeft className="w-3.5 h-3.5" /> Tunadai ({summary.weDemand.totalCount})
               </button>
               <button
                 onClick={() => setActiveTypeTab('THEY_DEMAND')}
-                className={`px-3 py-1.5 rounded-md font-medium flex items-center gap-1.5 transition ${
-                  activeTypeTab === 'THEY_DEMAND'
-                    ? 'bg-amber-600 text-white shadow-xs'
-                    : 'text-amber-400 hover:bg-slate-900'
-                }`}
+                className={`px-3 py-1.5 rounded-md font-medium flex items-center gap-1.5 transition ${activeTypeTab === 'THEY_DEMAND' ? 'bg-amber-600 text-white shadow-xs' : 'text-amber-400 hover:bg-slate-900'}`}
               >
-                <ArrowUpRight className="w-3.5 h-3.5" />
-                Wanatudai ({summary.theyDemand.totalCount})
+                <ArrowUpRight className="w-3.5 h-3.5" /> Wanatudai ({summary.theyDemand.totalCount})
               </button>
             </div>
 
@@ -864,42 +841,23 @@ export const DebtManagement: React.FC = () => {
                 className="w-full bg-slate-950 text-xs text-white pl-9 pr-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-blue-500"
               />
               {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300"
-                >
+                <button onClick={() => setSearchQuery('')} className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300">
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
-
             <div className="flex items-center gap-2">
               <span className="text-xs text-slate-500 whitespace-nowrap">Kuanzia:</span>
-              <input
-                type="date"
-                value={startDate}
-                onChange={e => setStartDate(e.target.value)}
-                className="w-full bg-slate-950 text-xs text-white px-2.5 py-1.5 rounded-lg border border-slate-800 focus:outline-none focus:border-blue-500"
-              />
+              <input type="date" value={startDate} onChange={e => setStartDate(e.target.value)}
+                className="w-full bg-slate-950 text-xs text-white px-2.5 py-1.5 rounded-lg border border-slate-800 focus:outline-none focus:border-blue-500" />
             </div>
-
             <div className="flex items-center gap-2">
               <span className="text-xs text-slate-500 whitespace-nowrap">Mpaka:</span>
-              <input
-                type="date"
-                value={endDate}
-                onChange={e => setEndDate(e.target.value)}
-                className="w-full bg-slate-950 text-xs text-white px-2.5 py-1.5 rounded-lg border border-slate-800 focus:outline-none focus:border-blue-500"
-              />
+              <input type="date" value={endDate} onChange={e => setEndDate(e.target.value)}
+                className="w-full bg-slate-950 text-xs text-white px-2.5 py-1.5 rounded-lg border border-slate-800 focus:outline-none focus:border-blue-500" />
               {(startDate || endDate) && (
-                <button
-                  onClick={() => {
-                    setStartDate('');
-                    setEndDate('');
-                  }}
-                  className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
-                  title="Ondoa tarehe"
-                >
+                <button onClick={() => { setStartDate(''); setEndDate(''); }}
+                  className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs" title="Ondoa tarehe">
                   <X className="w-3.5 h-3.5" />
                 </button>
               )}
@@ -907,25 +865,19 @@ export const DebtManagement: React.FC = () => {
           </div>
         </div>
 
-        {/* ═══════════════════════════════════════════════════════
-            ACTIVE DEBTS SECTION (unpaid / partially paid / overdue / due today)
-        ═══════════════════════════════════════════════════════ */}
+        {/* Active Debts */}
         <div>
           <div className="flex items-center justify-between mb-2 px-1">
             <div className="flex items-center gap-2">
               <div className="p-1 rounded-md bg-amber-500/10 border border-amber-500/20">
                 <CircleDot className="w-4 h-4 text-amber-400" />
               </div>
-              <h2 className="text-sm font-bold text-white">
-                Madeni Yanayoendelea (Active Debts)
-              </h2>
+              <h2 className="text-sm font-bold text-white">Madeni Yanayoendelea (Active Debts)</h2>
               <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
                 {activeDebts.length}
               </span>
             </div>
-            <span className="text-[11px] text-slate-500">
-              Yaliyochelewa, yanayotakiwa leo, na yenye malipo ya awamu
-            </span>
+            <span className="text-[11px] text-slate-500">Yaliyochelewa, yanayotakiwa leo, na yenye malipo ya awamu</span>
           </div>
 
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
@@ -937,61 +889,29 @@ export const DebtManagement: React.FC = () => {
                     <tr>
                       <td colSpan={9} className="py-10 text-center text-slate-500">
                         <CheckCircle2 className="w-8 h-8 mx-auto mb-2 opacity-30 text-emerald-500" />
-                        <div className="font-medium text-slate-400">
-                          Hakuna madeni yanayoendelea 🎉
-                        </div>
-                        <div className="text-[11px] text-slate-600 mt-0.5">
-                          Madeni yote yamekamilika kulingana na vichujio vilivyowekwa.
-                        </div>
+                        <div className="font-medium text-slate-400">Hakuna madeni yanayoendelea 🎉</div>
+                        <div className="text-[11px] text-slate-600 mt-0.5">Madeni yote yamekamilika kulingana na vichujio vilivyowekwa.</div>
                       </td>
                     </tr>
-                  ) : (
-                    visibleActive.map(renderDebtRow)
-                  )}
+                  ) : visibleActive.map(renderDebtRow)}
                 </tbody>
               </table>
             </div>
-
-            {/* Active pagination footer */}
             {activeDebts.length > PAGE_SIZE && (
               <div className="px-5 py-3 border-t border-slate-800/60 bg-slate-950/30 flex items-center justify-between gap-3">
                 <div className="text-[11px] text-slate-500">
-                  Showing{' '}
-                  <span className="text-slate-300 font-semibold">
-                    {Math.min(activeVisible, activeDebts.length)}
-                  </span>{' '}
-                  of{' '}
-                  <span className="text-slate-300 font-semibold">{activeDebts.length}</span>{' '}
-                  active debts
+                  Showing <span className="text-slate-300 font-semibold">{Math.min(activeVisible, activeDebts.length)}</span> of <span className="text-slate-300 font-semibold">{activeDebts.length}</span> active debts
                 </div>
                 <div className="flex items-center gap-2">
                   {activeVisible > PAGE_SIZE && (
-                    <button
-                      onClick={handleSeeLessActive}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
-                    >
+                    <button onClick={handleSeeLessActive} className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition">
                       Show Less
                     </button>
                   )}
                   {hasMoreActive && (
-                    <button
-                      onClick={handleSeeMoreActive}
-                      disabled={loadingActive}
-                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white text-xs font-semibold shadow transition disabled:opacity-60 disabled:cursor-wait"
-                    >
-                      {loadingActive ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Loading...</span>
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown className="w-3.5 h-3.5" />
-                          <span>
-                            See More ({Math.min(PAGE_SIZE, remainingActive)} of {remainingActive})
-                          </span>
-                        </>
-                      )}
+                    <button onClick={handleSeeMoreActive} disabled={loadingActive}
+                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold shadow transition disabled:opacity-60 disabled:cursor-wait">
+                      {loadingActive ? (<><Loader2 className="w-3.5 h-3.5 animate-spin" /><span>Loading...</span></>) : (<><ChevronDown className="w-3.5 h-3.5" /><span>See More ({Math.min(PAGE_SIZE, remainingActive)} of {remainingActive})</span></>)}
                     </button>
                   )}
                 </div>
@@ -1000,25 +920,19 @@ export const DebtManagement: React.FC = () => {
           </div>
         </div>
 
-        {/* ═══════════════════════════════════════════════════════
-            COMPLETED DEBTS SECTION (fully paid / cancelled / archived)
-        ═══════════════════════════════════════════════════════ */}
+        {/* Completed Debts */}
         <div>
           <div className="flex items-center justify-between mb-2 px-1">
             <div className="flex items-center gap-2">
               <div className="p-1 rounded-md bg-emerald-500/10 border border-emerald-500/20">
                 <Archive className="w-4 h-4 text-emerald-400" />
               </div>
-              <h2 className="text-sm font-bold text-white">
-                Madeni Yaliyokamilika (All Completed)
-              </h2>
+              <h2 className="text-sm font-bold text-white">Madeni Yaliyokamilika (All Completed)</h2>
               <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
                 {completedDebts.length}
               </span>
             </div>
-            <span className="text-[11px] text-slate-500">
-              Yaliyolipwa kikamilifu au yaliyofutwa
-            </span>
+            <span className="text-[11px] text-slate-500">Yaliyolipwa kikamilifu au yaliyofutwa</span>
           </div>
 
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
@@ -1030,61 +944,29 @@ export const DebtManagement: React.FC = () => {
                     <tr>
                       <td colSpan={9} className="py-10 text-center text-slate-500">
                         <Archive className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                        <div className="font-medium text-slate-400">
-                          Hakuna madeni yaliyokamilika bado
-                        </div>
-                        <div className="text-[11px] text-slate-600 mt-0.5">
-                          Madeni yatakayo lipwa kikamilifu yataonekana hapa.
-                        </div>
+                        <div className="font-medium text-slate-400">Hakuna madeni yaliyokamilika bado</div>
+                        <div className="text-[11px] text-slate-600 mt-0.5">Madeni yatakayo lipwa kikamilifu yataonekana hapa.</div>
                       </td>
                     </tr>
-                  ) : (
-                    visibleCompleted.map(renderDebtRow)
-                  )}
+                  ) : visibleCompleted.map(renderDebtRow)}
                 </tbody>
               </table>
             </div>
-
-            {/* Completed pagination footer */}
             {completedDebts.length > PAGE_SIZE && (
               <div className="px-5 py-3 border-t border-slate-800/60 bg-slate-950/30 flex items-center justify-between gap-3">
                 <div className="text-[11px] text-slate-500">
-                  Showing{' '}
-                  <span className="text-slate-300 font-semibold">
-                    {Math.min(completedVisible, completedDebts.length)}
-                  </span>{' '}
-                  of{' '}
-                  <span className="text-slate-300 font-semibold">{completedDebts.length}</span>{' '}
-                  completed debts
+                  Showing <span className="text-slate-300 font-semibold">{Math.min(completedVisible, completedDebts.length)}</span> of <span className="text-slate-300 font-semibold">{completedDebts.length}</span> completed debts
                 </div>
                 <div className="flex items-center gap-2">
                   {completedVisible > PAGE_SIZE && (
-                    <button
-                      onClick={handleSeeLessCompleted}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
-                    >
+                    <button onClick={handleSeeLessCompleted} className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition">
                       Show Less
                     </button>
                   )}
                   {hasMoreCompleted && (
-                    <button
-                      onClick={handleSeeMoreCompleted}
-                      disabled={loadingCompleted}
-                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-semibold shadow transition disabled:opacity-60 disabled:cursor-wait"
-                    >
-                      {loadingCompleted ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Loading...</span>
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown className="w-3.5 h-3.5" />
-                          <span>
-                            See More ({Math.min(PAGE_SIZE, remainingCompleted)} of {remainingCompleted})
-                          </span>
-                        </>
-                      )}
+                    <button onClick={handleSeeMoreCompleted} disabled={loadingCompleted}
+                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow transition disabled:opacity-60 disabled:cursor-wait">
+                      {loadingCompleted ? (<><Loader2 className="w-3.5 h-3.5 animate-spin" /><span>Loading...</span></>) : (<><ChevronDown className="w-3.5 h-3.5" /><span>See More ({Math.min(PAGE_SIZE, remainingCompleted)} of {remainingCompleted})</span></>)}
                     </button>
                   )}
                 </div>
@@ -1093,8 +975,6 @@ export const DebtManagement: React.FC = () => {
           </div>
         </div>
       </div>
-
-      {/* ─── MODALS (unchanged) ─────────────────────────────── */}
 
       {/* CREATE / EDIT DEBT MODAL */}
       {isCreateModalOpen && (
@@ -1111,10 +991,7 @@ export const DebtManagement: React.FC = () => {
                     : 'Rekodi Deni Jipya la Kampuni (Wanatudai)'}
                 </span>
               </h3>
-              <button
-                onClick={() => setIsCreateModalOpen(false)}
-                className="text-slate-400 hover:text-white p-1 rounded"
-              >
+              <button onClick={() => setIsCreateModalOpen(false)} className="text-slate-400 hover:text-white p-1 rounded">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1125,28 +1002,21 @@ export const DebtManagement: React.FC = () => {
                   Aina ya Deni / Debt Type <span className="text-rose-400">*</span>
                 </label>
                 <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFormType('WE_DEMAND')}
+                  <button type="button" onClick={() => setFormType('WE_DEMAND')}
                     className={`py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-2 transition ${
                       formType === 'WE_DEMAND'
                         ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300 shadow-xs'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                    }`}
-                  >
+                    }`}>
                     <ArrowDownLeft className="w-4 h-4 text-emerald-400" />
                     <span>Tunadai (Mteja Anatupa)</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setFormType('THEY_DEMAND')}
+                  <button type="button" onClick={() => setFormType('THEY_DEMAND')}
                     className={`py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-2 transition ${
                       formType === 'THEY_DEMAND'
                         ? 'bg-amber-600/20 border-amber-500 text-amber-300 shadow-xs'
                         : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
-                    }`}
-                  >
+                    }`}>
                     <ArrowUpRight className="w-4 h-4 text-amber-400" />
                     <span>Wanatudai (Tunalipa Mtoa Huduma)</span>
                   </button>
@@ -1155,21 +1025,37 @@ export const DebtManagement: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
-                  Jina la Mteja / Mtoa Huduma (Name) <span className="text-rose-400">*</span>
+                  Jina la Mteja / Mtoa Huduma <span className="text-rose-400">*</span>
                 </label>
-                <input
-                  type="text"
-                  required
-                  placeholder={
-                    formType === 'WE_DEMAND'
-                      ? 'Mfano: Juma, Mama Amina, Musa...'
-                      : 'Mfano: ABC Supplier, Twiga Cement...'
-                  }
-                  value={formName}
-                  onChange={e => setFormName(e.target.value)}
-                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                />
+                <input type="text" required
+                  placeholder={formType === 'WE_DEMAND' ? 'Mfano: Juma, Mama Amina, Musa...' : 'Mfano: ABC Supplier, Twiga Cement...'}
+                  value={formName} onChange={e => setFormName(e.target.value)}
+                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
               </div>
+
+              {/* ✅ Sender dropdown — WE_DEMAND only */}
+              {formType === 'WE_DEMAND' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">
+                    Sender wa Beem (Kwa Vikumbusho) <span className="text-rose-400">*</span>
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {BEEM_SENDERS.map(name => (
+                      <button key={name} type="button" onClick={() => setFormSender(name)}
+                        className={`py-2 px-2 rounded-lg border text-[10px] font-semibold transition text-center ${
+                          formSender === name
+                            ? 'bg-blue-600/20 border-blue-500 text-blue-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:bg-slate-900'
+                        }`}>
+                        {name}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-1 flex items-center gap-1">
+                    <Info className="w-3 h-3" /> Jina hili litaonekana kwa mteja anayepokea ujumbe wa kikumbusho.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -1178,40 +1064,26 @@ export const DebtManagement: React.FC = () => {
                   </label>
                   <span className="text-[10px] text-slate-500">Andika kwa mkono (Plain text)</span>
                 </div>
-                <input
-                  type="text"
-                  placeholder="Mfano: Daftari, Simenti mifuko 10, Sare ya shule..."
-                  value={formProduct}
-                  onChange={e => setFormProduct(e.target.value)}
-                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                />
+                <input type="text" placeholder="Mfano: Daftari, Simenti mifuko 10, Sare ya shule..."
+                  value={formProduct} onChange={e => setFormProduct(e.target.value)}
+                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Jumla ya Deni / Total Amount (TSh) <span className="text-rose-400">*</span>
+                    Jumla ya Deni (TSh) <span className="text-rose-400">*</span>
                   </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="10,000"
-                    value={formAmount}
-                    onChange={e => setFormAmount(formatPriceInput(e.target.value))}
-                    className="w-full bg-slate-950 text-xs font-mono font-bold text-emerald-400 px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                  />
+                  <input type="text" required placeholder="10,000"
+                    value={formAmount} onChange={e => setFormAmount(formatPriceInput(e.target.value))}
+                    className="w-full bg-slate-950 text-xs font-mono font-bold text-emerald-400 px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
                 </div>
-
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1">
                     Siku ya Kulipa (Day to Pay)
                   </label>
-                  <input
-                    type="date"
-                    value={formDueDate}
-                    onChange={e => setFormDueDate(e.target.value)}
-                    className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                  />
+                  <input type="date" value={formDueDate} onChange={e => setFormDueDate(e.target.value)}
+                    className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
                 </div>
               </div>
 
@@ -1219,44 +1091,32 @@ export const DebtManagement: React.FC = () => {
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
                   Namba ya Simu / Mawasiliano (Contact)
                 </label>
-                <input
-                  type="text"
-                  placeholder="Mfano: 0712345678"
-                  value={formContact}
-                  onChange={e => setFormContact(e.target.value)}
-                  className="w-full bg-slate-950 text-xs font-mono text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                />
+                <input type="text" placeholder="Mfano: 0712345678"
+                  value={formContact} onChange={e => setFormContact(e.target.value)}
+                  className="w-full bg-slate-950 text-xs font-mono text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
+                {formType === 'WE_DEMAND' && (
+                  <p className="text-[10px] text-slate-500 mt-1">Namba hii itatumika kutuma vikumbusho vya malipo.</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1">
                   Maelezo ya Ziada / Notes (Hiari)
                 </label>
-                <textarea
-                  rows={2}
-                  placeholder="Maelezo mengine yoyote kuhusu deni hili..."
-                  value={formNotes}
-                  onChange={e => setFormNotes(e.target.value)}
-                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500 resize-none"
-                />
+                <textarea rows={2} placeholder="Maelezo mengine yoyote kuhusu deni hili..."
+                  value={formNotes} onChange={e => setFormNotes(e.target.value)}
+                  className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500 resize-none" />
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
-                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition"
-                >
+                <button type="button" onClick={() => setIsCreateModalOpen(false)}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition">
                   Ghairi (Cancel)
                 </button>
-                <button
-                  type="submit"
+                <button type="submit"
                   className={`px-5 py-2 rounded-lg text-white text-xs font-semibold shadow-sm transition ${
-                    formType === 'WE_DEMAND'
-                      ? 'bg-emerald-600 hover:bg-emerald-500'
-                      : 'bg-amber-600 hover:bg-amber-500'
-                  }`}
-                >
+                    formType === 'WE_DEMAND' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-amber-600 hover:bg-amber-500'
+                  }`}>
                   {editingDebt ? 'Hifadhi Mabadiliko' : 'Hifadhi Deni Hili'}
                 </button>
               </div>
@@ -1266,263 +1126,159 @@ export const DebtManagement: React.FC = () => {
       )}
 
       {/* PAYMENT MODAL */}
-      {payingDebt &&
-        (() => {
-          const totalDebt = payingDebt.amount;
-          const currentPaid =
-            payingDebt.paidAmount || (payingDebt.status === 'PAID' ? totalDebt : 0);
-          const currentRemaining =
-            payingDebt.remainingAmount !== undefined
-              ? payingDebt.remainingAmount
-              : Math.max(0, totalDebt - currentPaid);
-          const typedPayAmt = parsePriceInput(paymentAmountInput) || 0;
-          const calculatedRemainder = Math.max(0, currentRemaining - typedPayAmt);
-          const isPayingFull = calculatedRemainder <= 0 && typedPayAmt >= currentRemaining;
+      {payingDebt && (() => {
+        const totalDebt = payingDebt.amount;
+        const currentPaid = payingDebt.paidAmount || (payingDebt.status === 'PAID' ? totalDebt : 0);
+        const currentRemaining = payingDebt.remainingAmount !== undefined ? payingDebt.remainingAmount : Math.max(0, totalDebt - currentPaid);
+        const typedPayAmt = parsePriceInput(paymentAmountInput) || 0;
+        const calculatedRemainder = Math.max(0, currentRemaining - typedPayAmt);
+        const isPayingFull = calculatedRemainder <= 0 && typedPayAmt >= currentRemaining;
 
-          return (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs overflow-y-auto">
-              <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-150 my-auto">
-                <div
-                  className={`p-4 border-b flex items-center justify-between ${
-                    payingDebt.type === 'WE_DEMAND'
-                      ? 'bg-emerald-950/60 border-emerald-800/60 text-emerald-300'
-                      : 'bg-amber-950/60 border-amber-800/60 text-amber-300'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <div className="p-1.5 rounded-lg bg-black/40">
-                      <DollarSign className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-sm text-white">
-                        {payingDebt.type === 'WE_DEMAND'
-                          ? 'Pokea Malipo ya Deni (Kutoka kwa Mteja)'
-                          : 'Lipa Deni la Mtoa Huduma (Wanatudai)'}
-                      </h3>
-                      <p className="text-[11px] text-slate-300 font-normal">
-                        Unaweza kulipa kiasi chote au sehemu ya deni (Partial payment)
-                      </p>
-                    </div>
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs overflow-y-auto">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-150 my-auto">
+              <div className={`p-4 border-b flex items-center justify-between ${
+                payingDebt.type === 'WE_DEMAND' ? 'bg-emerald-950/60 border-emerald-800/60 text-emerald-300' : 'bg-amber-950/60 border-amber-800/60 text-amber-300'
+              }`}>
+                <div className="flex items-center gap-2">
+                  <div className="p-1.5 rounded-lg bg-black/40"><DollarSign className="w-5 h-5" /></div>
+                  <div>
+                    <h3 className="font-bold text-sm text-white">
+                      {payingDebt.type === 'WE_DEMAND' ? 'Pokea Malipo ya Deni (Kutoka kwa Mteja)' : 'Lipa Deni la Mtoa Huduma (Wanatudai)'}
+                    </h3>
+                    <p className="text-[11px] text-slate-300 font-normal">Unaweza kulipa kiasi chote au sehemu ya deni</p>
                   </div>
-                  <button
-                    onClick={() => setPayingDebt(null)}
-                    className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
                 </div>
+                <button onClick={() => setPayingDebt(null)} className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
 
-                <form onSubmit={handleConfirmPayment} className="p-5 space-y-4 text-xs">
-                  <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 space-y-2">
+              <form onSubmit={handleConfirmPayment} className="p-5 space-y-4 text-xs">
+                <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 space-y-2">
+                  <div className="flex justify-between items-center">
+                    <span className="text-slate-400">Jina la Mhusika:</span>
+                    <span className="font-bold text-white text-sm">{payingDebt.debtorName}</span>
+                  </div>
+                  {payingDebt.productDescription && (
                     <div className="flex justify-between items-center">
-                      <span className="text-slate-400">Jina la Mhusika:</span>
-                      <span className="font-bold text-white text-sm">
-                        {payingDebt.debtorName}
-                      </span>
-                    </div>
-                    {payingDebt.productDescription && (
-                      <div className="flex justify-between items-center">
-                        <span className="text-slate-400">Bidhaa/Maelezo:</span>
-                        <span className="text-slate-300">{payingDebt.productDescription}</span>
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-center">
-                      <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                        <div className="text-[10px] text-slate-400 uppercase">Jumla ya Deni</div>
-                        <div className="font-mono font-bold text-white text-xs mt-0.5">
-                          {formatCurrency(totalDebt, settings.currencySymbol)}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                        <div className="text-[10px] text-slate-400 uppercase">Zilizo Lipwa</div>
-                        <div className="font-mono font-bold text-emerald-400 text-xs mt-0.5">
-                          {formatCurrency(currentPaid, settings.currencySymbol)}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded bg-slate-900 border border-emerald-500/30">
-                        <div className="text-[10px] text-amber-400 uppercase font-semibold">
-                          Baki ya Sasa
-                        </div>
-                        <div className="font-mono font-extrabold text-amber-300 text-sm mt-0.5">
-                          {formatCurrency(currentRemaining, settings.currencySymbol)}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-bold text-slate-200">
-                        Kiasi Kinacholipwa Sasa / Amount Paying (TSh) *
-                      </label>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPaymentAmountInput(currentRemaining.toString())
-                          }
-                          className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-bold border border-emerald-500/40"
-                        >
-                          Lipa Yote (
-                          {formatCurrency(currentRemaining, settings.currencySymbol)})
-                        </button>
-                        {currentRemaining > 100 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPaymentAmountInput(
-                                Math.floor(currentRemaining / 2).toString()
-                              )
-                            }
-                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold"
-                          >
-                            50%
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <input
-                      type="text"
-                      required
-                      placeholder="Weka kiasi..."
-                      value={paymentAmountInput}
-                      onChange={e =>
-                        setPaymentAmountInput(formatPriceInput(e.target.value))
-                      }
-                      className="w-full bg-slate-950 text-base font-mono font-extrabold text-white px-3 py-2 rounded-xl border-2 border-emerald-500/50 focus:outline-none focus:border-emerald-400 shadow-inner"
-                    />
-                  </div>
-
-                  <div
-                    className={`p-3 rounded-xl border flex items-center justify-between ${
-                      isPayingFull
-                        ? 'bg-emerald-950/40 border-emerald-600/40 text-emerald-300'
-                        : 'bg-blue-950/40 border-blue-600/40 text-blue-300'
-                    }`}
-                  >
-                    <div>
-                      <span className="text-[11px] block text-slate-400">
-                        Salio Litakalobaki Baada ya Malipo:
-                      </span>
-                      <span className="font-mono text-base font-extrabold text-white">
-                        {formatCurrency(calculatedRemainder, settings.currencySymbol)}
-                      </span>
-                    </div>
-
-                    <span
-                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase ${
-                        isPayingFull
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
-                      }`}
-                    >
-                      {isPayingFull ? '✓ Limelipwa Kamili' : '⏱ Bado Deni (Sehemu)'}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1">
-                        Njia ya Malipo (Method)
-                      </label>
-                      <select
-                        value={paymentMethod}
-                        onChange={e => setPaymentMethod(e.target.value)}
-                        className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                      >
-                        <option value="CASH">Taslimu (Cash)</option>
-                        <option value="MOBILE_MONEY">Simu (M-Pesa / Tigo / Airtel)</option>
-                        <option value="BANK">Benki (Bank Transfer)</option>
-                        <option value="OTHER">Nyingine (Other)</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-300 mb-1">
-                        Tarehe ya Malipo (Date)
-                      </label>
-                      <input
-                        type="date"
-                        value={paymentDate}
-                        onChange={e => setPaymentDate(e.target.value)}
-                        className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">
-                      Maelezo ya Malipo (Hiari / Notes)
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Mfano: Malipo ya awamu ya kwanza taslimu dukani..."
-                      value={paymentNote}
-                      onChange={e => setPaymentNote(e.target.value)}
-                      className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500"
-                    />
-                  </div>
-
-                  {payingDebt.payments && payingDebt.payments.length > 0 && (
-                    <div className="pt-2 border-t border-slate-800">
-                      <div className="text-[11px] font-semibold text-slate-400 mb-1.5 flex items-center gap-1">
-                        <History className="w-3.5 h-3.5 text-blue-400" />
-                        <span>Historia ya Awamu Zilizolipwa Kabla:</span>
-                      </div>
-                      <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
-                        {payingDebt.payments.map((p, idx) => (
-                          <div
-                            key={p.id || idx}
-                            className="flex justify-between items-center p-1.5 rounded bg-slate-950 border border-slate-800 text-[10px]"
-                          >
-                            <div>
-                              <span className="font-mono text-slate-400">
-                                {p.paymentDate}
-                              </span>
-                              <span className="text-slate-500 ml-1">
-                                ({p.paymentMethod})
-                              </span>
-                              {p.notes && (
-                                <span className="text-slate-400 ml-1 italic">
-                                  - {p.notes}
-                                </span>
-                              )}
-                            </div>
-                            <span className="font-mono font-bold text-emerald-400">
-                              +{formatCurrency(p.amount, settings.currencySymbol)}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
+                      <span className="text-slate-400">Bidhaa/Maelezo:</span>
+                      <span className="text-slate-300">{payingDebt.productDescription}</span>
                     </div>
                   )}
-
-                  <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => setPayingDebt(null)}
-                      className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition"
-                    >
-                      Ghairi
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-md transition flex items-center gap-2"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>
-                        Hifadhi Malipo (
-                        {formatCurrency(typedPayAmt || 0, settings.currencySymbol)})
-                      </span>
-                    </button>
+                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-center">
+                    <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400 uppercase">Jumla ya Deni</div>
+                      <div className="font-mono font-bold text-white text-xs mt-0.5">{formatCurrency(totalDebt, settings.currencySymbol)}</div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                      <div className="text-[10px] text-slate-400 uppercase">Zilizo Lipwa</div>
+                      <div className="font-mono font-bold text-emerald-400 text-xs mt-0.5">{formatCurrency(currentPaid, settings.currencySymbol)}</div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-900 border border-emerald-500/30">
+                      <div className="text-[10px] text-amber-400 uppercase font-semibold">Baki ya Sasa</div>
+                      <div className="font-mono font-extrabold text-amber-300 text-sm mt-0.5">{formatCurrency(currentRemaining, settings.currencySymbol)}</div>
+                    </div>
                   </div>
-                </form>
-              </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-bold text-slate-200">Kiasi Kinacholipwa Sasa (TSh) *</label>
+                    <div className="flex items-center gap-1">
+                      <button type="button" onClick={() => setPaymentAmountInput(currentRemaining.toString())}
+                        className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-bold border border-emerald-500/40">
+                        Lipa Yote ({formatCurrency(currentRemaining, settings.currencySymbol)})
+                      </button>
+                      {currentRemaining > 100 && (
+                        <button type="button" onClick={() => setPaymentAmountInput(Math.floor(currentRemaining / 2).toString())}
+                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold">
+                          50%
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input type="text" required placeholder="Weka kiasi..."
+                    value={paymentAmountInput} onChange={e => setPaymentAmountInput(formatPriceInput(e.target.value))}
+                    className="w-full bg-slate-950 text-base font-mono font-extrabold text-white px-3 py-2 rounded-xl border-2 border-emerald-500/50 focus:outline-none focus:border-emerald-400 shadow-inner" />
+                </div>
+
+                <div className={`p-3 rounded-xl border flex items-center justify-between ${
+                  isPayingFull ? 'bg-emerald-950/40 border-emerald-600/40 text-emerald-300' : 'bg-blue-950/40 border-blue-600/40 text-blue-300'
+                }`}>
+                  <div>
+                    <span className="text-[11px] block text-slate-400">Salio Litakalobaki Baada ya Malipo:</span>
+                    <span className="font-mono text-base font-extrabold text-white">{formatCurrency(calculatedRemainder, settings.currencySymbol)}</span>
+                  </div>
+                  <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase ${
+                    isPayingFull ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                  }`}>
+                    {isPayingFull ? '✓ Limelipwa Kamili' : '⏱ Bado Deni (Sehemu)'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">Njia ya Malipo (Method)</label>
+                    <select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)}
+                      className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500">
+                      <option value="CASH">Taslimu (Cash)</option>
+                      <option value="MOBILE_MONEY">Simu (M-Pesa / Tigo / Airtel)</option>
+                      <option value="BANK">Benki (Bank Transfer)</option>
+                      <option value="OTHER">Nyingine (Other)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">Tarehe ya Malipo (Date)</label>
+                    <input type="date" value={paymentDate} onChange={e => setPaymentDate(e.target.value)}
+                      className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Maelezo ya Malipo (Hiari / Notes)</label>
+                  <input type="text" placeholder="Mfano: Malipo ya awamu ya kwanza taslimu dukani..."
+                    value={paymentNote} onChange={e => setPaymentNote(e.target.value)}
+                    className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-emerald-500" />
+                </div>
+
+                {payingDebt.payments && payingDebt.payments.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800">
+                    <div className="text-[11px] font-semibold text-slate-400 mb-1.5 flex items-center gap-1">
+                      <History className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Historia ya Awamu Zilizolipwa Kabla:</span>
+                    </div>
+                    <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+                      {payingDebt.payments.map((p, idx) => (
+                        <div key={p.id || idx} className="flex justify-between items-center p-1.5 rounded bg-slate-950 border border-slate-800 text-[10px]">
+                          <div>
+                            <span className="font-mono text-slate-400">{p.paymentDate}</span>
+                            <span className="text-slate-500 ml-1">({p.paymentMethod})</span>
+                            {p.notes && <span className="text-slate-400 ml-1 italic">- {p.notes}</span>}
+                          </div>
+                          <span className="font-mono font-bold text-emerald-400">+{formatCurrency(p.amount, settings.currencySymbol)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
+                  <button type="button" onClick={() => setPayingDebt(null)}
+                    className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition">
+                    Ghairi
+                  </button>
+                  <button type="submit"
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-md transition flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Hifadhi Malipo ({formatCurrency(typedPayAmt || 0, settings.currencySymbol)})</span>
+                  </button>
+                </div>
+              </form>
             </div>
-          );
-        })()}
+          </div>
+        );
+      })()}
 
       {/* PAYMENT HISTORY MODAL */}
       {viewingHistoryDebt && (
@@ -1533,52 +1289,33 @@ export const DebtManagement: React.FC = () => {
                 <History className="w-5 h-5" />
                 <span>Historia ya Malipo: {viewingHistoryDebt.debtorName}</span>
               </div>
-              <button
-                onClick={() => setViewingHistoryDebt(null)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg"
-              >
+              <button onClick={() => setViewingHistoryDebt(null)} className="text-slate-400 hover:text-white p-1 rounded-lg">
                 <X className="w-4 h-4" />
               </button>
             </div>
-
             <div className="p-5 space-y-4 text-xs">
               <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 flex justify-between items-center">
                 <div>
                   <div className="text-slate-400">Jumla ya Deni:</div>
-                  <div className="text-sm font-bold font-mono text-white">
-                    {formatCurrency(viewingHistoryDebt.amount, settings.currencySymbol)}
-                  </div>
+                  <div className="text-sm font-bold font-mono text-white">{formatCurrency(viewingHistoryDebt.amount, settings.currencySymbol)}</div>
                 </div>
                 <div>
                   <div className="text-slate-400">Zilizolipwa:</div>
-                  <div className="text-sm font-bold font-mono text-emerald-400">
-                    {formatCurrency(
-                      viewingHistoryDebt.paidAmount || 0,
-                      settings.currencySymbol
-                    )}
-                  </div>
+                  <div className="text-sm font-bold font-mono text-emerald-400">{formatCurrency(viewingHistoryDebt.paidAmount || 0, settings.currencySymbol)}</div>
                 </div>
                 <div>
                   <div className="text-slate-400">Baki Iliyobaki:</div>
                   <div className="text-sm font-bold font-mono text-amber-400">
                     {formatCurrency(
-                      viewingHistoryDebt.remainingAmount !== undefined
-                        ? viewingHistoryDebt.remainingAmount
-                        : viewingHistoryDebt.status === 'PAID'
-                        ? 0
-                        : viewingHistoryDebt.amount,
+                      viewingHistoryDebt.remainingAmount !== undefined ? viewingHistoryDebt.remainingAmount : viewingHistoryDebt.status === 'PAID' ? 0 : viewingHistoryDebt.amount,
                       settings.currencySymbol
                     )}
                   </div>
                 </div>
               </div>
-
               <div>
-                <h4 className="font-bold text-slate-300 mb-2">
-                  Orodha ya Awamu za Malipo
-                </h4>
-                {!viewingHistoryDebt.payments ||
-                viewingHistoryDebt.payments.length === 0 ? (
+                <h4 className="font-bold text-slate-300 mb-2">Orodha ya Awamu za Malipo</h4>
+                {!viewingHistoryDebt.payments || viewingHistoryDebt.payments.length === 0 ? (
                   <div className="p-6 text-center text-slate-500 bg-slate-950 rounded-lg border border-slate-800">
                     Hakuna malipo yaliyorekodiwa bado.
                   </div>
@@ -1597,26 +1334,13 @@ export const DebtManagement: React.FC = () => {
                       <tbody className="divide-y divide-slate-800">
                         {viewingHistoryDebt.payments.map((payment, idx) => (
                           <tr key={payment.id || idx} className="hover:bg-slate-850/40">
+                            <td className="p-2.5 font-mono text-slate-300">{payment.paymentDate}</td>
+                            <td className="p-2.5 font-mono font-bold text-emerald-400">{formatCurrency(payment.amount, settings.currencySymbol)}</td>
+                            <td className="p-2.5 text-slate-400">{payment.paymentMethod}</td>
                             <td className="p-2.5 font-mono text-slate-300">
-                              {payment.paymentDate}
+                              {payment.remainingAfter !== undefined ? formatCurrency(payment.remainingAfter, settings.currencySymbol) : '—'}
                             </td>
-                            <td className="p-2.5 font-mono font-bold text-emerald-400">
-                              {formatCurrency(payment.amount, settings.currencySymbol)}
-                            </td>
-                            <td className="p-2.5 text-slate-400">
-                              {payment.paymentMethod}
-                            </td>
-                            <td className="p-2.5 font-mono text-slate-300">
-                              {payment.remainingAfter !== undefined
-                                ? formatCurrency(
-                                    payment.remainingAfter,
-                                    settings.currencySymbol
-                                  )
-                                : '—'}
-                            </td>
-                            <td className="p-2.5 text-slate-400">
-                              {payment.paidByName || 'Cashier'}
-                            </td>
+                            <td className="p-2.5 text-slate-400">{payment.paidByName || 'Cashier'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1624,12 +1348,9 @@ export const DebtManagement: React.FC = () => {
                   </div>
                 )}
               </div>
-
               <div className="flex justify-end pt-2">
-                <button
-                  onClick={() => setViewingHistoryDebt(null)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-medium text-xs transition"
-                >
+                <button onClick={() => setViewingHistoryDebt(null)}
+                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-medium text-xs transition">
                   Funga
                 </button>
               </div>
@@ -1638,41 +1359,27 @@ export const DebtManagement: React.FC = () => {
         </div>
       )}
 
-      {/* DELETE CONFIRMATION MODAL */}
+      {/* DELETE MODAL */}
       {deletingDebt && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
           <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-150">
             <div className="p-5">
               <div className="flex items-center gap-3 mb-3 text-rose-400">
                 <AlertTriangle className="w-6 h-6 shrink-0" />
-                <h3 className="font-bold text-sm text-white">
-                  Futa Rekodi ya Deni la "{deletingDebt.debtorName}"?
-                </h3>
+                <h3 className="font-bold text-sm text-white">Futa Rekodi ya Deni la "{deletingDebt.debtorName}"?</h3>
               </div>
-
               <p className="text-xs text-slate-300 mb-4">
-                Una uhakika unataka kufuta rekodi hii ya deni la{' '}
-                {formatCurrency(deletingDebt.amount, settings.currencySymbol)} (
-                {deletingDebt.productDescription || 'bidhaa'})?
-                <br />
-                <br />
-                <strong className="text-rose-400">Onyo:</strong> Ufutaji huu hauwezi
-                kutenduliwa.
+                Una uhakika unataka kufuta rekodi hii ya deni la {formatCurrency(deletingDebt.amount, settings.currencySymbol)} ({deletingDebt.productDescription || 'bidhaa'})?
+                <br /><br />
+                <strong className="text-rose-400">Onyo:</strong> Ufutaji huu hauwezi kutenduliwa.
               </p>
-
               <div className="flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setDeletingDebt(null)}
-                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition"
-                >
+                <button type="button" onClick={() => setDeletingDebt(null)}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition">
                   Ghairi
                 </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmDelete}
-                  className="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-sm transition"
-                >
+                <button type="button" onClick={handleConfirmDelete}
+                  className="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-sm transition">
                   Futa Deni
                 </button>
               </div>
