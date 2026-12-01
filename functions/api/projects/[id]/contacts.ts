@@ -1,0 +1,186 @@
+// functions/api/projects/[id]/contacts.ts
+// POST   /api/projects/:id/contacts         { name, phone, notes? } → add contact
+// PUT    /api/projects/:id/contacts         { contactId, name?, phone?, notes? } → update
+// DELETE /api/projects/:id/contacts         ?contactId=xxx → delete
+
+import type { PagesFunction } from '@cloudflare/workers-types';
+import {
+  json, optionsResponse, genId, nowIso, normalizePhone,
+  isValidPhone, contactRowToObj,
+} from '../../_helpers';
+
+type Env = { DB: D1Database };
+
+export const onRequestOptions: PagesFunction = async () => optionsResponse();
+
+// ── POST — add contact ─────────────────────────────────────
+export const onRequestPost: PagesFunction<Env> = async ({ params, request, env }) => {
+  try {
+    const projectId = String(params.id || '');
+    if (!projectId) return json({ success: false, error: 'Missing project id' }, 400);
+
+    const body: any = await request.json().catch(() => null);
+    if (!body) return json({ success: false, error: 'No data provided' }, 400);
+
+    const name = String(body.name || '').trim();
+    const phoneRaw = String(body.phone || '').trim();
+    const notes = body.notes ? String(body.notes).trim() : null;
+    const createdBy = body.createdBy ? String(body.createdBy) : null;
+
+    if (!name) return json({ success: false, error: 'Contact name is required' }, 400);
+    if (!phoneRaw) return json({ success: false, error: 'Phone is required' }, 400);
+    if (!isValidPhone(phoneRaw)) {
+      return json({ success: false, error: 'Invalid phone. Use 0712345678 or 255712345678' }, 400);
+    }
+
+    const phone = normalizePhone(phoneRaw);
+
+    // Confirm project exists
+    const project = await env.DB
+      .prepare(`SELECT id FROM projects WHERE id = ?`)
+      .bind(projectId)
+      .first<any>();
+    if (!project) return json({ success: false, error: 'Project not found' }, 404);
+
+    // Duplicate phone check
+    const dup = await env.DB
+      .prepare(`SELECT id, name FROM project_contacts WHERE project_id = ? AND phone = ?`)
+      .bind(projectId, phone)
+      .first<any>();
+    if (dup) {
+      return json({
+        success: false,
+        error: `Phone already exists for "${dup.name}" in this project`,
+      }, 409);
+    }
+
+    const id = genId('ct');
+    const ts = nowIso();
+
+    await env.DB
+      .prepare(
+        `INSERT INTO project_contacts (id, project_id, name, phone, notes, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(id, projectId, name, phone, notes, createdBy, ts)
+      .run();
+
+    // Touch project.updated_at
+    await env.DB
+      .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
+      .bind(ts, projectId)
+      .run();
+
+    return json({
+      success: true,
+      contact: { id, name, phone, notes: notes || undefined, createdAt: ts },
+    });
+  } catch (err: any) {
+    console.error('POST /api/projects/:id/contacts error:', err);
+    return json({ success: false, error: err?.message || 'Server error' }, 500);
+  }
+};
+
+// ── PUT — update contact ───────────────────────────────────
+export const onRequestPut: PagesFunction<Env> = async ({ params, request, env }) => {
+  try {
+    const projectId = String(params.id || '');
+    if (!projectId) return json({ success: false, error: 'Missing project id' }, 400);
+
+    const body: any = await request.json().catch(() => null);
+    if (!body) return json({ success: false, error: 'No data provided' }, 400);
+
+    const contactId = String(body.contactId || '');
+    if (!contactId) return json({ success: false, error: 'Missing contactId' }, 400);
+
+    const existing = await env.DB
+      .prepare(`SELECT * FROM project_contacts WHERE id = ? AND project_id = ?`)
+      .bind(contactId, projectId)
+      .first<any>();
+    if (!existing) return json({ success: false, error: 'Contact not found' }, 404);
+
+    const name = body.name !== undefined ? String(body.name).trim() : existing.name;
+    if (!name) return json({ success: false, error: 'Contact name is required' }, 400);
+
+    let phone = existing.phone;
+    if (body.phone !== undefined) {
+      const phoneRaw = String(body.phone).trim();
+      if (!isValidPhone(phoneRaw)) {
+        return json({ success: false, error: 'Invalid phone' }, 400);
+      }
+      phone = normalizePhone(phoneRaw);
+
+      // Duplicate check against OTHER contacts in this project
+      const dup = await env.DB
+        .prepare(`SELECT id, name FROM project_contacts WHERE project_id = ? AND phone = ? AND id != ?`)
+        .bind(projectId, phone, contactId)
+        .first<any>();
+      if (dup) {
+        return json({
+          success: false,
+          error: `Phone already exists for "${dup.name}" in this project`,
+        }, 409);
+      }
+    }
+
+    const notes =
+      body.notes !== undefined ? (body.notes ? String(body.notes).trim() : null) : existing.notes;
+
+    await env.DB
+      .prepare(`UPDATE project_contacts SET name = ?, phone = ?, notes = ? WHERE id = ?`)
+      .bind(name, phone, notes, contactId)
+      .run();
+
+    // Touch project.updated_at
+    const ts = nowIso();
+    await env.DB
+      .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
+      .bind(ts, projectId)
+      .run();
+
+    return json({
+      success: true,
+      contact: {
+        id: contactId,
+        name,
+        phone,
+        notes: notes || undefined,
+        createdAt: existing.created_at,
+      },
+    });
+  } catch (err: any) {
+    console.error('PUT /api/projects/:id/contacts error:', err);
+    return json({ success: false, error: err?.message || 'Server error' }, 500);
+  }
+};
+
+// ── DELETE — remove contact ────────────────────────────────
+export const onRequestDelete: PagesFunction<Env> = async ({ params, request, env }) => {
+  try {
+    const projectId = String(params.id || '');
+    if (!projectId) return json({ success: false, error: 'Missing project id' }, 400);
+
+    const url = new URL(request.url);
+    const contactId = url.searchParams.get('contactId');
+    if (!contactId) return json({ success: false, error: 'Missing contactId' }, 400);
+
+    const res = await env.DB
+      .prepare(`DELETE FROM project_contacts WHERE id = ? AND project_id = ?`)
+      .bind(contactId, projectId)
+      .run();
+
+    const changes = res.meta?.changes ?? 0;
+    if (changes === 0) return json({ success: false, error: 'Contact not found' }, 404);
+
+    const ts = nowIso();
+    await env.DB
+      .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
+      .bind(ts, projectId)
+      .run();
+
+    return json({ success: true });
+  } catch (err: any) {
+    console.error('DELETE /api/projects/:id/contacts error:', err);
+    return json({ success: false, error: err?.message || 'Server error' }, 500);
+  }
+};
