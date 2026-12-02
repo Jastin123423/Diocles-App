@@ -26,7 +26,7 @@ type Env = {
 const VALID_SENDERS = ['DIOCLES L', 'P HARDWARE', 'GOBA STNARY'];
 const BEEM_ENDPOINT = 'https://apisms.beem.africa/v1/send';
 
-export const onRequestOptions: PagesHandler = async () => optionsResponse();
+export const onRequestOptions: PagesHandler = async ({ request }) => optionsResponse(request);
 
 const toBase64 = (v: string) => btoa(v);
 
@@ -81,31 +81,32 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
           success: false,
           error: 'SMS gateway is not configured on the server. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
         },
-        500
+        500,
+        request
       );
     }
 
     const body: any = await request.json().catch(() => null);
-    if (!body) return json({ success: false, error: 'No data provided' }, 400);
+    if (!body) return json({ success: false, error: 'No data provided' }, 400, request);
 
     const projectId = String(body.projectId || '').trim();
     const sender = String(body.sender || '').trim();
     const template = String(body.body || '').trim();
 
-    if (!projectId) return json({ success: false, error: 'Missing projectId' }, 400);
+    if (!projectId) return json({ success: false, error: 'Missing projectId' }, 400, request);
     if (!VALID_SENDERS.includes(sender)) {
-      return json({ success: false, error: `Sender "${sender}" not allowed` }, 400);
+      return json({ success: false, error: `Sender "${sender}" not allowed` }, 400, request);
     }
-    if (!template) return json({ success: false, error: 'Message body is empty' }, 400);
+    if (!template) return json({ success: false, error: 'Message body is empty' }, 400, request);
     if (template.length > 1000) {
-      return json({ success: false, error: 'Message body exceeds maximum allowed length' }, 400);
+      return json({ success: false, error: 'Message body exceeds maximum allowed length' }, 400, request);
     }
 
     const project = await env.DB
       .prepare(`SELECT id, name FROM projects WHERE id = ?`)
       .bind(projectId)
       .first<any>();
-    if (!project) return json({ success: false, error: 'Project not found' }, 404);
+    if (!project) return json({ success: false, error: 'Project not found' }, 404, request);
 
     const { results: contacts } = await env.DB
       .prepare(`SELECT id, name, phone FROM project_contacts WHERE project_id = ? ORDER BY created_at ASC`)
@@ -113,7 +114,7 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       .all<any>();
 
     if (!contacts || contacts.length === 0) {
-      return json({ success: false, error: 'Project has no contacts' }, 400);
+      return json({ success: false, error: 'Project has no contacts' }, 400, request);
     }
 
     const results: Array<{
@@ -174,19 +175,23 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     const status =
       failedCount === 0 ? 'SENT' : sentCount === 0 ? 'FAILED' : 'PARTIAL';
 
-    return json({
-      success: true,
-      stats: {
-        total: contacts.length,
-        sent: sentCount,
-        failed: failedCount,
+    return json(
+      {
+        success: true,
+        stats: {
+          total: contacts.length,
+          sent: sentCount,
+          failed: failedCount,
+        },
+        status,
+        results,
+        message: `Sent ${sentCount}/${contacts.length} via "${sender}" — ${failedCount} failed`,
       },
-      status,
-      results,
-      message: `Sent ${sentCount}/${contacts.length} via "${sender}" — ${failedCount} failed`,
-    });
+      200,
+      request
+    );
   } catch (err: any) {
     console.error('POST /api/send-bulk-sms error:', err);
-    return json({ success: false, error: 'Failed to dispatch bulk SMS.' }, 500);
+    return json({ success: false, error: 'Failed to dispatch bulk SMS.' }, 500, request);
   }
 };

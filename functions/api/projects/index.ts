@@ -15,7 +15,7 @@ import {
 
 type Env = { DB: D1Database };
 
-export const onRequestOptions: PagesHandler = async () => optionsResponse();
+export const onRequestOptions: PagesHandler = async ({ request }) => optionsResponse(request);
 
 export const onRequestGet: PagesHandler<Env> = async ({ request, env }) => {
   try {
@@ -27,15 +27,11 @@ export const onRequestGet: PagesHandler<Env> = async ({ request, env }) => {
       .all<any>();
 
     if (!projectRows || projectRows.length === 0) {
-      return json({ success: true, projects: [] });
+      return json({ success: true, projects: [] }, 200, request);
     }
 
-    const ids = projectRows.map(p => p.id);
-    const placeholders = ids.map(() => '?').join(',');
-
     const { results: contactRows } = await env.DB
-      .prepare(`SELECT * FROM project_contacts WHERE project_id IN (${placeholders}) ORDER BY created_at ASC`)
-      .bind(...ids)
+      .prepare(`SELECT * FROM project_contacts ORDER BY created_at ASC`)
       .all<any>();
 
     const contactsByProject = new Map<string, any[]>();
@@ -48,10 +44,10 @@ export const onRequestGet: PagesHandler<Env> = async ({ request, env }) => {
       projectRowToObj(p, contactsByProject.get(p.id) || [])
     );
 
-    return json({ success: true, projects });
+    return json({ success: true, projects }, 200, request);
   } catch (err: any) {
     console.error('GET /api/projects error:', err);
-    return json({ success: false, error: 'Failed to load projects.' }, 500);
+    return json({ success: false, error: 'Failed to load projects.' }, 500, request);
   }
 };
 
@@ -61,42 +57,59 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     if (auth.response) return auth.response;
 
     const body: any = await request.json().catch(() => null);
-    if (!body) return json({ success: false, error: 'No data provided' }, 400);
+    if (!body) return json({ success: false, error: 'No data provided' }, 400, request);
 
     const name = String(body.name || '').trim();
-    if (!name) return json({ success: false, error: 'Project name is required' }, 400);
+    if (!name) return json({ success: false, error: 'Project name is required' }, 400, request);
 
     const VALID_COLORS = ['emerald', 'blue', 'amber', 'violet', 'rose', 'cyan'];
     const color = VALID_COLORS.includes(body.color) ? body.color : 'emerald';
     const description = body.description ? String(body.description).trim() : null;
     const createdBy = auth.userId;
 
-    const id = genId('proj');
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    const id = /^[a-zA-Z0-9_-]{3,80}$/.test(requestedId) ? requestedId : genId('proj');
     const ts = nowIso();
 
     await env.DB
       .prepare(
         `INSERT INTO projects (id, name, description, color, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           color = excluded.color,
+           updated_at = excluded.updated_at`
       )
       .bind(id, name, description, color, createdBy, ts, ts)
       .run();
 
-    return json({
-      success: true,
-      project: {
-        id,
-        name,
-        description: description || undefined,
-        color,
-        createdBy,
-        createdAt: ts,
-        updatedAt: ts,
-        contacts: [],
+    const { results: existingContacts } = await env.DB
+      .prepare(`SELECT * FROM project_contacts WHERE project_id = ? ORDER BY created_at ASC`)
+      .bind(id)
+      .all<any>();
+
+    return json(
+      {
+        success: true,
+        project: projectRowToObj(
+          {
+            id,
+            name,
+            description,
+            color,
+            created_by: createdBy,
+            created_at: ts,
+            updated_at: ts,
+          },
+          existingContacts || []
+        ),
       },
-    });
+      200,
+      request
+    );
   } catch (err: any) {
     console.error('POST /api/projects error:', err);
-    return json({ success: false, error: 'Failed to create project.' }, 500);
+    return json({ success: false, error: 'Failed to create project.' }, 500, request);
   }
 };

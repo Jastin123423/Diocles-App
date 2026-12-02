@@ -1,57 +1,86 @@
-export async function onRequestOptions() {
-  return new Response(null, {
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-ID',
-      'Access-Control-Max-Age': '86400',
-    },
-  });
+import { D1Database, PagesHandler, json, optionsResponse } from './_helpers';
+
+type Env = { DB: D1Database };
+
+async function hashPassword(plainText: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(plainText + '_omnibiz_salt_v1');
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
-export async function onRequestPost(context: any) {
-  const { request, env } = context;
-  
+export const onRequestOptions: PagesHandler = async ({ request }) => optionsResponse(request);
+
+export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
   try {
-    const { username, password } = await request.json();
-    
+    const body: any = await request.json().catch(() => null);
+    const username = String(body?.username || '').trim();
+    const password = String(body?.password || '');
+
     if (!username || !password) {
-      return new Response(JSON.stringify({ error: 'Username and password required' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-      });
+      return json({ success: false, error: 'Username and password required' }, 400, request);
     }
 
     const user = await env.DB.prepare(
       'SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND status = ?'
-    ).bind(username, 'ACTIVE').first();
+    )
+      .bind(username, 'ACTIVE')
+      .first<any>();
 
     if (!user) {
-      return new Response(JSON.stringify({ error: 'Invalid credentials' }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-      });
+      return json({ success: false, error: 'Invalid credentials' }, 401, request);
     }
 
-    return new Response(JSON.stringify({
-      success: true,
-      user: {
-        id: user.id,
-        username: user.username,
-        name: user.name,
-        role: user.role,
-        color: user.color,
-        status: user.status,
-        assignedShopIds: JSON.parse(user.assigned_shop_ids || '[]'),
+    if (user.password_hash) {
+      const computedHash = await hashPassword(password);
+      if (computedHash !== user.password_hash) {
+        return json({ success: false, error: 'Invalid credentials' }, 401, request);
+      }
+    }
+
+    let assignedShopIds: string[] = [];
+    try {
+      assignedShopIds =
+        typeof user.assigned_shop_ids === 'string'
+          ? JSON.parse(user.assigned_shop_ids || '[]')
+          : user.assigned_shop_ids || [];
+    } catch {
+      assignedShopIds = [];
+    }
+
+    let permissions: Record<string, any> = {};
+    try {
+      permissions =
+        typeof user.permissions === 'string'
+          ? JSON.parse(user.permissions || '{}')
+          : user.permissions || {};
+    } catch {
+      permissions = {};
+    }
+
+    return json(
+      {
+        success: true,
+        user: {
+          id: user.id,
+          username: user.username,
+          name: user.name,
+          role: user.role,
+          color: user.color,
+          status: user.status,
+          assignedShopIds,
+          permissions,
+          avatarUrl: user.avatar_url || null,
+        },
+        token: `token_${user.id}_${Date.now()}`,
       },
-      token: `token_${user.id}_${Date.now()}`,
-    }), {
-      headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-    });
+      200,
+      request
+    );
   } catch (error: any) {
-    return new Response(JSON.stringify({ error: error.message }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-    });
+    console.error('POST /api/login error:', error);
+    return json({ success: false, error: 'Authentication failed.' }, 500, request);
   }
-}
+};

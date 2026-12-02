@@ -22,19 +22,43 @@ export type PagesHandler<Env = Record<string, any>> = (
   context: PagesContext<Env>
 ) => Promise<Response> | Response;
 
-export const cors = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-ID',
+const ALLOWED_ORIGIN_PATTERNS = [
+  /^https:\/\/([a-z0-9-]+\.)?diocres\.jobsreport\.online$/i,
+  /^https:\/\/[a-z0-9-]+\.pages\.dev$/i,
+  /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i,
+  /^https:\/\/[a-z0-9-]+\.run\.app$/i,
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i,
+  /^capacitor:\/\/localhost$/i,
+];
+
+export const buildCorsHeaders = (request?: Request): Record<string, string> => {
+  const origin = request?.headers.get('Origin') || '';
+  const allowedOrigin =
+    origin && ALLOWED_ORIGIN_PATTERNS.some(re => re.test(origin))
+      ? origin
+      : 'https://diocres.jobsreport.online';
+
+  return {
+    'Access-Control-Allow-Origin': allowedOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-ID',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
 };
 
-export const json = (data: any, status = 200) =>
+export const json = (data: any, status = 200, request?: Request) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    headers: {
+      ...buildCorsHeaders(request),
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    },
   });
 
-export const optionsResponse = () => new Response(null, { status: 204, headers: cors });
+export const optionsResponse = (request?: Request) =>
+  new Response(null, { status: 204, headers: buildCorsHeaders(request) });
 
 export const normalizePhone = (value: any): string => {
   let v = String(value || '').trim().replace(/[^\d+]/g, '');
@@ -105,7 +129,7 @@ export const requireAuth = async (
     return {
       ok: false,
       userId: '',
-      response: json({ success: false, error: 'Authentication required. Please sign in again.' }, 401),
+      response: json({ success: false, error: 'Authentication required. Please sign in again.' }, 401, request),
     };
   }
 
@@ -120,7 +144,7 @@ export const requireAuth = async (
         return {
           ok: false,
           userId: '',
-          response: json({ success: false, error: 'Unauthorized or inactive account.' }, 401),
+          response: json({ success: false, error: 'Unauthorized or inactive account.' }, 401, request),
         };
       }
 
@@ -140,7 +164,7 @@ export const requireAuth = async (
           return {
             ok: false,
             userId: '',
-            response: json({ success: false, error: 'Permission denied: Projects & Broadcast access required.' }, 403),
+            response: json({ success: false, error: 'Permission denied: Projects & Broadcast access required.' }, 403, request),
           };
         }
       }
@@ -149,7 +173,7 @@ export const requireAuth = async (
       return {
         ok: false,
         userId: '',
-        response: json({ success: false, error: 'Authentication verification failed.' }, 500),
+        response: json({ success: false, error: 'Authentication verification failed.' }, 500, request),
       };
     }
   }

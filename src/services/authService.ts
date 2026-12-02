@@ -144,17 +144,22 @@ export class AuthService {
 
     console.log('[Login] Local user:', { id: user.id, name: user.name, role: user.role, permissions: user.permissions });
 
-    // Try cloud login in background (non-blocking)
-    CloudflareApi.login(username, plainPassword)
-      .then(result => {
-        if (result.success && result.token) {
-          CloudflareApi.setToken(result.token);
-          console.log('Cloud token stored for future sync');
+    // Acquire cloud auth token before returning (short timeout so offline login still works seamlessly)
+    try {
+      const cloudResult = await Promise.race([
+        CloudflareApi.login(username, plainPassword),
+        new Promise<null>(resolve => setTimeout(() => resolve(null), 5000)),
+      ]);
+      if (cloudResult?.success && cloudResult.token) {
+        CloudflareApi.setToken(cloudResult.token);
+        if (cloudResult.user?.permissions) {
+          user.permissions = AuthService.parsePermissions(cloudResult.user.permissions);
+          AuthService.setActiveUser(user);
         }
-      })
-      .catch(() => {
-        console.log('Cloud login deferred - will sync later');
-      });
+      }
+    } catch {
+      console.log('Cloud login deferred - continuing in offline mode');
+    }
 
     return { success: true, user };
   }

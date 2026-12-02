@@ -40,6 +40,9 @@ export class CloudflareApi {
   }
 
   static getToken(): string | null {
+    if (!this.token && typeof localStorage !== 'undefined') {
+      this.token = localStorage.getItem('omnibiz_auth_token');
+    }
     return this.token;
   }
 
@@ -82,10 +85,11 @@ export class CloudflareApi {
       throw new Error('OFFLINE: Cannot reach cloud endpoint');
     }
 
+    const token = this.getToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-Device-ID': this.getDeviceId(),
-      ...(this.token ? { 'Authorization': `Bearer ${this.token}` } : {}),
+      ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
       ...(options.headers as Record<string, string>),
     };
 
@@ -96,7 +100,9 @@ export class CloudflareApi {
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-      throw new Error(error.error || `API Error: ${response.status}`);
+      const apiErr: any = new Error(error.error || `API Error: ${response.status}`);
+      apiErr.status = response.status;
+      throw apiErr;
     }
 
     return await response.json();
@@ -127,14 +133,14 @@ export class CloudflareApi {
     token?: string;
     error?: string;
   }> {
-    return this.request('/auth/login', {
+    return this.request('/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     });
   }
 
   static async logout(userId: string): Promise<{ success: boolean }> {
-    return this.request('/auth/logout', {
+    return this.request('/logout', {
       method: 'POST',
       body: JSON.stringify({ userId }),
     });
@@ -421,6 +427,7 @@ export class CloudflareApi {
   }
 
   static async createProject(project: {
+    id?: string;
     name: string;
     description?: string;
     color: string;
@@ -450,7 +457,7 @@ export class CloudflareApi {
 
   static async addProjectContact(
     projectId: string,
-    contact: { name: string; phone: string; notes?: string; createdBy?: string }
+    contact: { id?: string; name: string; phone: string; notes?: string; createdBy?: string }
   ): Promise<{ success: boolean; contact: any }> {
     return this.request(`/projects/${encodeURIComponent(projectId)}/contacts`, {
       method: 'POST',

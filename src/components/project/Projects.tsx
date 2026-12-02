@@ -26,6 +26,8 @@ import {
 } from 'lucide-react';
 
 const PROJECTS_STORAGE_KEY = 'diocres_projects_v1';
+const UNSYNCED_PROJECTS_KEY = 'diocres_unsynced_projects_v1';
+const SYNCED_PROJECTS_KEY = 'diocres_synced_projects_v1';
 const TEMPLATES_STORAGE_KEY = 'diocres_msg_templates_v1';
 const SCHEDULED_STORAGE_KEY = 'diocres_scheduled_msgs_v1';
 
@@ -73,7 +75,7 @@ const formatPhoneDisplay = (p: string) => {
 
 const validatePhone = (p: string) => {
   const n = normalizePhone(p);
-  return n.length >= 11 && n.startsWith('255');
+  return n.length === 12 && n.startsWith('255');
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -82,41 +84,211 @@ const validatePhone = (p: string) => {
 type TabKey = 'projects' | 'messages' | 'schedule';
 
 export const Projects: React.FC = () => {
-  const { currentUser, dbState, addToast } = useApp();
+  const { currentUser, dbState, addToast, logout } = useApp();
 
   const [activeTab, setActiveTab] = useState<TabKey>('projects');
 
   // Persisted data (synced with /api/projects when online + localStorage cache)
   const [projects, setProjects] = useState<Project[]>(() => loadLocalJson<Project[]>(PROJECTS_STORAGE_KEY, []));
+  const [unsyncedProjectIds, setUnsyncedProjectIds] = useState<string[]>(() =>
+    loadLocalJson<string[]>(UNSYNCED_PROJECTS_KEY, [])
+  );
   const [templates, setTemplates] = useState<MessageTemplate[]>(() => loadLocalJson<MessageTemplate[]>(TEMPLATES_STORAGE_KEY, []));
   const [scheduled, setScheduled] = useState<ScheduledMessage[]>(() => loadLocalJson<ScheduledMessage[]>(SCHEDULED_STORAGE_KEY, []));
 
   const [loadingData, setLoadingData] = useState(false);
+  const [savingProject, setSavingProject] = useState(false);
+  const [savingContact, setSavingContact] = useState(false);
+  const [syncingUnsynced, setSyncingUnsynced] = useState(false);
+  const [authSyncNeeded, setAuthSyncNeeded] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const markProjectUnsynced = (id: string) => {
+    setUnsyncedProjectIds(prev => (prev.includes(id) ? prev : [...prev, id]));
+  };
+
+  const unmarkProjectUnsynced = (id: string) => {
+    setUnsyncedProjectIds(prev => prev.filter(x => x !== id));
+  };
+
+  const recordSyncedIds = (ids: string[]) => {
+    try {
+      const existing = loadLocalJson<string[]>(SYNCED_PROJECTS_KEY, []);
+      const merged = Array.from(new Set([...existing, ...ids]));
+      localStorage.setItem(SYNCED_PROJECTS_KEY, JSON.stringify(merged));
+    } catch { /* ignore */ }
+  };
+
+  const isAuthErr = (err: any) =>
+    err?.status === 401 ||
+    String(err?.message || '').toLowerCase().includes('authentication required') ||
+    String(err?.message || '').toLowerCase().includes('unauthorized');
+
+  // Push a single local-only project + its contacts to Cloudflare D1
+  const pushLocalProjectToDb = async (localProject: Project): Promise<Project> => {
+    const createRes = await CloudflareApi.createProject({
+      id: localProject.id,
+      name: localProject.name,
+      description: localProject.description,
+      color: localProject.color,
+      createdBy: localProject.createdBy || currentUser?.id,
+    });
+
+    if (!createRes?.success || !createRes.project) {
+      throw new Error('Server did not return created project');
+    }
+
+    const serverProj: Project = {
+      ...createRes.project,
+      contacts: Array.isArray(createRes.project.contacts) ? createRes.project.contacts : [],
+    };
+
+    const existingPhones = new Set(serverProj.contacts.map(c => normalizePhone(c.phone)));
+    const addedContacts: ProjectContact[] = [...serverProj.contacts];
+
+    for (const c of localProject.contacts || []) {
+      const norm = normalizePhone(c.phone);
+      if (!validatePhone(norm) || existingPhones.has(norm)) continue;
+      try {
+        const cRes = await CloudflareApi.addProjectContact(serverProj.id, {
+          id: c.id,
+          name: c.name,
+          phone: norm,
+          notes: c.notes,
+          createdBy: currentUser?.id,
+        });
+        if (cRes?.success && cRes.contact) {
+          addedContacts.push(cRes.contact);
+          existingPhones.add(norm);
+        }
+      } catch (err: any) {
+        if (err?.status !== 409) throw err;
+      }
+    }
+
+    const finalProject: Project = { ...serverProj, contacts: addedContacts };
+    setProjects(prev => prev.map(p => (p.id === localProject.id ? finalProject : p)));
+    setOpenProjectDetailId(prev => (prev === localProject.id ? finalProject.id : prev));
+    unmarkProjectUnsynced(localProject.id);
+    recordSyncedIds([finalProject.id]);
+    return finalProject;
+  };
+
+  const fetchProjectsFromCloud = async (showToast = false) => {
+    setLoadingData(true);
+    setSyncError(null);
+    try {
+      if (!CloudflareApi.getToken()) {
+        setAuthSyncNeeded(true);
+        setSyncError('Cloud database session missing. Sign out and sign in again to sync projects.');
+        return;
+      }
+
+      const res = await CloudflareApi.getProjects();
+      if (res?.success && Array.isArray(res.projects)) {
+        setAuthSyncNeeded(false);
+        setSyncError(null);
+        const cloudProjects: Project[] = res.projects;
+        const cloudIds = new Set(cloudProjects.map(p => p.id));
+        const previouslySyncedIds = new Set(loadLocalJson<string[]>(SYNCED_PROJECTS_KEY, []));
+        const currentLocal = loadLocalJson<Project[]>(PROJECTS_STORAGE_KEY, []);
+        const currentUnsynced = new Set(loadLocalJson<string[]>(UNSYNCED_PROJECTS_KEY, []));
+
+        // Preserve local-only projects that have never been synced to D1 yet
+        const localOnly = currentLocal.filter(
+          p => !cloudIds.has(p.id) && (currentUnsynced.has(p.id) || !previouslySyncedIds.has(p.id))
+        );
+
+        const nextUnsyncedIds = localOnly.map(p => p.id);
+        setUnsyncedProjectIds(nextUnsyncedIds);
+        recordSyncedIds(cloudProjects.map(p => p.id));
+        setProjects([...localOnly, ...cloudProjects]);
+
+        // Auto-push any local-only projects into D1 now that we are authenticated
+        if (localOnly.length > 0) {
+          let pushed = 0;
+          for (const lp of localOnly) {
+            try {
+              await pushLocalProjectToDb(lp);
+              pushed++;
+            } catch {
+              // Keep marked unsynced for manual retry
+            }
+          }
+          if (pushed > 0) {
+            addToast({
+              type: 'success',
+              title: `${pushed} local project${pushed > 1 ? 's' : ''} synced to database`,
+            });
+          }
+        } else if (showToast) {
+          addToast({ type: 'success', title: 'Projects synced from database' });
+        }
+      }
+    } catch (err: any) {
+      if (isAuthErr(err)) {
+        setAuthSyncNeeded(true);
+        setSyncError('Authentication required to sync projects with database. Please sign out and sign in again.');
+      } else {
+        setSyncError(err?.message || 'Could not reach database.');
+      }
+      if (showToast) {
+        addToast({
+          type: 'error',
+          title: 'Database sync failed',
+          description: err?.message || 'Could not load projects from database.',
+        });
+      }
+    } finally {
+      setLoadingData(false);
+    }
+  };
+
+  const handleSyncAllUnsynced = async () => {
+    if (unsyncedProjectIds.length === 0) {
+      await fetchProjectsFromCloud(true);
+      return;
+    }
+    setSyncingUnsynced(true);
+    let pushed = 0;
+    let lastErr = '';
+    const toPush = projects.filter(p => unsyncedProjectIds.includes(p.id));
+    for (const lp of toPush) {
+      try {
+        await pushLocalProjectToDb(lp);
+        pushed++;
+      } catch (err: any) {
+        lastErr = err?.message || 'Sync error';
+        if (isAuthErr(err)) {
+          setAuthSyncNeeded(true);
+          break;
+        }
+      }
+    }
+    setSyncingUnsynced(false);
+    if (pushed > 0) {
+      setSyncError(null);
+      addToast({ type: 'success', title: `Synced ${pushed}/${toPush.length} project(s) to database` });
+    }
+    if (lastErr) {
+      setSyncError(lastErr);
+      addToast({ type: 'error', title: 'Some projects failed to sync', description: lastErr });
+    }
+  };
 
   // Sync projects from Cloudflare D1 API on mount
   useEffect(() => {
-    let cancelled = false;
-    setLoadingData(true);
-    CloudflareApi.getProjects()
-      .then(res => {
-        if (!cancelled && res?.success && Array.isArray(res.projects)) {
-          setProjects(res.projects);
-        }
-      })
-      .catch(() => {
-        // Offline or backend not configured — keep local cached projects
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingData(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+    fetchProjectsFromCloud(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     try { localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects)); } catch { /* ignore */ }
   }, [projects]);
+
+  useEffect(() => {
+    try { localStorage.setItem(UNSYNCED_PROJECTS_KEY, JSON.stringify(unsyncedProjectIds)); } catch { /* ignore */ }
+  }, [unsyncedProjectIds]);
 
   useEffect(() => {
     try { localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(templates)); } catch { /* ignore */ }
@@ -253,7 +425,7 @@ export const Projects: React.FC = () => {
 
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser) return;
+    if (!currentUser || savingProject) return;
     if (!formProjectName.trim()) {
       addToast({ type: 'error', title: 'Weka jina la project' });
       return;
@@ -261,57 +433,141 @@ export const Projects: React.FC = () => {
 
     const name = formProjectName.trim();
     const description = formProjectDesc.trim() || undefined;
+    setSavingProject(true);
 
-    if (editingProject) {
-      const updatedLocal = {
-        ...editingProject,
-        name,
-        description,
-        color: formProjectColor,
-        updatedAt: new Date().toISOString(),
-      };
-      setProjects(prev => prev.map(p => (p.id === editingProject.id ? updatedLocal : p)));
-      CloudflareApi.updateProject(editingProject.id, { name, description, color: formProjectColor })
-        .then(res => {
+    try {
+      if (editingProject) {
+        const updatedLocal: Project = {
+          ...editingProject,
+          name,
+          description,
+          color: formProjectColor,
+          updatedAt: new Date().toISOString(),
+        };
+
+        try {
+          const res = await CloudflareApi.updateProject(editingProject.id, {
+            name,
+            description,
+            color: formProjectColor,
+          });
           if (res?.success && res.project) {
             setProjects(prev => prev.map(p => (p.id === editingProject.id ? res.project : p)));
+            unmarkProjectUnsynced(editingProject.id);
+            recordSyncedIds([res.project.id]);
+            setAuthSyncNeeded(false);
+            setSyncError(null);
+            addToast({ type: 'success', title: 'Project updated in database' });
+          } else {
+            throw new Error('Failed to update project in database');
           }
-        })
-        .catch(() => { /* keep local update */ });
-      addToast({ type: 'success', title: 'Project updated' });
-    } else {
-      const tempId = genId('proj');
-      const newProject: Project = {
-        id: tempId,
-        name,
-        description,
-        color: formProjectColor,
-        contacts: [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        createdBy: currentUser.id,
-      };
-      setProjects(prev => [newProject, ...prev]);
-      CloudflareApi.createProject({ name, description, color: formProjectColor, createdBy: currentUser.id })
-        .then(res => {
+        } catch (err: any) {
+          if (err?.status === 404) {
+            // Project only existed locally before — create it in D1 now
+            try {
+              await pushLocalProjectToDb(updatedLocal);
+              setAuthSyncNeeded(false);
+              setSyncError(null);
+              addToast({ type: 'success', title: 'Project saved to database' });
+            } catch (pushErr: any) {
+              setProjects(prev => prev.map(p => (p.id === editingProject.id ? updatedLocal : p)));
+              markProjectUnsynced(editingProject.id);
+              if (isAuthErr(pushErr)) setAuthSyncNeeded(true);
+              setSyncError(pushErr?.message || 'Database save failed');
+              addToast({
+                type: 'error',
+                title: 'Saved locally — database sync failed',
+                description: pushErr?.message || 'Could not reach database.',
+              });
+            }
+          } else {
+            setProjects(prev => prev.map(p => (p.id === editingProject.id ? updatedLocal : p)));
+            markProjectUnsynced(editingProject.id);
+            if (isAuthErr(err)) setAuthSyncNeeded(true);
+            setSyncError(err?.message || 'Database update failed');
+            addToast({
+              type: 'error',
+              title: 'Saved locally — database update failed',
+              description: err?.message || 'Could not update project in database.',
+            });
+          }
+        }
+      } else {
+        const localId = genId('proj');
+        const ts = new Date().toISOString();
+        const fallbackProject: Project = {
+          id: localId,
+          name,
+          description,
+          color: formProjectColor,
+          contacts: [],
+          createdAt: ts,
+          updatedAt: ts,
+          createdBy: currentUser.id,
+        };
+
+        try {
+          const res = await CloudflareApi.createProject({
+            id: localId,
+            name,
+            description,
+            color: formProjectColor,
+            createdBy: currentUser.id,
+          });
           if (res?.success && res.project) {
-            setProjects(prev => prev.map(p => (p.id === tempId ? res.project : p)));
+            setProjects(prev => [res.project, ...prev]);
+            recordSyncedIds([res.project.id]);
+            setAuthSyncNeeded(false);
+            setSyncError(null);
+            addToast({ type: 'success', title: 'Project saved to database' });
+          } else {
+            throw new Error('Server did not confirm project creation');
           }
-        })
-        .catch(() => { /* keep local project */ });
-      addToast({ type: 'success', title: 'Project created' });
+        } catch (err: any) {
+          setProjects(prev => [fallbackProject, ...prev]);
+          markProjectUnsynced(localId);
+          if (isAuthErr(err)) setAuthSyncNeeded(true);
+          setSyncError(err?.message || 'Failed to save project to database');
+          addToast({
+            type: 'error',
+            title: 'Saved locally — not in database yet',
+            description: err?.message || 'Sign out & sign in again or click Sync to DB.',
+          });
+        }
+      }
+      setIsProjectModalOpen(false);
+    } finally {
+      setSavingProject(false);
     }
-    setIsProjectModalOpen(false);
   };
 
-  const handleDeleteProject = () => {
+  const handleDeleteProject = async () => {
     if (!deletingProjectId) return;
     const idToDelete = deletingProjectId;
-    setProjects(prev => prev.filter(p => p.id !== idToDelete));
-    if (openProjectDetailId === idToDelete) setOpenProjectDetailId(null);
     setDeletingProjectId(null);
-    CloudflareApi.deleteProject(idToDelete).catch(() => { /* local delete already applied */ });
-    addToast({ type: 'info', title: 'Project deleted' });
+
+    try {
+      await CloudflareApi.deleteProject(idToDelete);
+      setProjects(prev => prev.filter(p => p.id !== idToDelete));
+      unmarkProjectUnsynced(idToDelete);
+      if (openProjectDetailId === idToDelete) setOpenProjectDetailId(null);
+      setAuthSyncNeeded(false);
+      addToast({ type: 'info', title: 'Project deleted from database' });
+    } catch (err: any) {
+      if (err?.status === 404 || unsyncedProjectIds.includes(idToDelete)) {
+        setProjects(prev => prev.filter(p => p.id !== idToDelete));
+        unmarkProjectUnsynced(idToDelete);
+        if (openProjectDetailId === idToDelete) setOpenProjectDetailId(null);
+        addToast({ type: 'info', title: 'Project deleted' });
+      } else {
+        if (isAuthErr(err)) setAuthSyncNeeded(true);
+        addToast({
+          type: 'error',
+          title: 'Failed to delete project from database',
+          description: err?.message || 'Please try again.',
+        });
+      }
+    }
   };
 
   // ─────────────────────────────────────────────────────────
@@ -341,9 +597,9 @@ export const Projects: React.FC = () => {
     setContactFormOpen(true);
   };
 
-  const handleSaveContact = (e: React.FormEvent) => {
+  const handleSaveContact = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!openProject) return;
+    if (!openProject || savingContact) return;
     if (!formContactName.trim()) {
       addToast({ type: 'error', title: 'Weka jina la mtu' });
       return;
@@ -352,109 +608,205 @@ export const Projects: React.FC = () => {
       addToast({ type: 'error', title: 'Namba si sahihi', description: 'Tumia mfano 0712345678 au 255712345678' });
       return;
     }
+    const normalizedPhone = normalizePhone(formContactPhone);
     // Duplicate check
     const dup = openProject.contacts.find(
-      c => normalizePhone(c.phone) === normalizePhone(formContactPhone) && c.id !== editingContactId
+      c => normalizePhone(c.phone) === normalizedPhone && c.id !== editingContactId
     );
     if (dup) {
       addToast({ type: 'error', title: 'Namba imerudiwa', description: `${dup.name} ana namba hii tayari.` });
       return;
     }
 
-    const projectId = openProject.id;
+    let projectId = openProject.id;
     const contactName = formContactName.trim();
-    const contactPhone = formContactPhone.trim();
     const contactNotes = formContactNotes.trim() || undefined;
+    setSavingContact(true);
 
-    if (editingContactId) {
-      const targetContactId = editingContactId;
-      setProjects(prev =>
-        prev.map(p =>
-          p.id === projectId
-            ? {
-                ...p,
-                contacts: p.contacts.map(c =>
-                  c.id === targetContactId
-                    ? { ...c, name: contactName, phone: contactPhone, notes: contactNotes }
-                    : c
-                ),
-                updatedAt: new Date().toISOString(),
+    try {
+      // If parent project was local-only, sync parent project to D1 first
+      if (unsyncedProjectIds.includes(projectId)) {
+        try {
+          const syncedProj = await pushLocalProjectToDb(openProject);
+          projectId = syncedProj.id;
+        } catch {
+          // Will fall through and handle error cleanly below
+        }
+      }
+
+      if (editingContactId) {
+        const targetContactId = editingContactId;
+        try {
+          const res = await CloudflareApi.updateProjectContact(projectId, {
+            contactId: targetContactId,
+            name: contactName,
+            phone: normalizedPhone,
+            notes: contactNotes,
+          });
+          const savedContact: ProjectContact =
+            res?.success && res.contact
+              ? res.contact
+              : {
+                  id: targetContactId,
+                  name: contactName,
+                  phone: normalizedPhone,
+                  notes: contactNotes,
+                  createdAt: new Date().toISOString(),
+                };
+          setProjects(prev =>
+            prev.map(p =>
+              p.id === projectId
+                ? {
+                    ...p,
+                    contacts: p.contacts.map(c => (c.id === targetContactId ? savedContact : c)),
+                    updatedAt: new Date().toISOString(),
+                  }
+                : p
+            )
+          );
+          setAuthSyncNeeded(false);
+          addToast({ type: 'success', title: 'Contact updated in database' });
+        } catch (err: any) {
+          setProjects(prev =>
+            prev.map(p =>
+              p.id === projectId
+                ? {
+                    ...p,
+                    contacts: p.contacts.map(c =>
+                      c.id === targetContactId
+                        ? { ...c, name: contactName, phone: normalizedPhone, notes: contactNotes }
+                        : c
+                    ),
+                    updatedAt: new Date().toISOString(),
+                  }
+                : p
+            )
+          );
+          markProjectUnsynced(projectId);
+          if (isAuthErr(err)) setAuthSyncNeeded(true);
+          addToast({
+            type: 'error',
+            title: 'Contact updated locally — DB sync failed',
+            description: err?.message || 'Could not update contact in database.',
+          });
+        }
+      } else {
+        const localContactId = genId('ct');
+        const fallbackContact: ProjectContact = {
+          id: localContactId,
+          name: contactName,
+          phone: normalizedPhone,
+          notes: contactNotes,
+          createdAt: new Date().toISOString(),
+        };
+
+        try {
+          const res = await CloudflareApi.addProjectContact(projectId, {
+            id: localContactId,
+            name: contactName,
+            phone: normalizedPhone,
+            notes: contactNotes,
+            createdBy: currentUser?.id,
+          });
+          if (res?.success && res.contact) {
+            setProjects(prev =>
+              prev.map(p =>
+                p.id === projectId
+                  ? { ...p, contacts: [...p.contacts, res.contact], updatedAt: new Date().toISOString() }
+                  : p
+              )
+            );
+            setAuthSyncNeeded(false);
+            addToast({ type: 'success', title: 'Contact saved to database' });
+          } else {
+            throw new Error('Failed to save contact');
+          }
+        } catch (err: any) {
+          if (err?.status === 404) {
+            // Parent project not in D1 yet — push project first, then add contact
+            try {
+              const syncedProj = await pushLocalProjectToDb(openProject);
+              projectId = syncedProj.id;
+              const retryRes = await CloudflareApi.addProjectContact(projectId, {
+                id: localContactId,
+                name: contactName,
+                phone: normalizedPhone,
+                notes: contactNotes,
+                createdBy: currentUser?.id,
+              });
+              if (retryRes?.success && retryRes.contact) {
+                setProjects(prev =>
+                  prev.map(p =>
+                    p.id === projectId
+                      ? { ...p, contacts: [...p.contacts, retryRes.contact], updatedAt: new Date().toISOString() }
+                      : p
+                  )
+                );
+                addToast({ type: 'success', title: 'Project & contact saved to database' });
+                resetContactForm();
+                return;
               }
-            : p
-        )
-      );
-      CloudflareApi.updateProjectContact(projectId, {
-        contactId: targetContactId,
-        name: contactName,
-        phone: contactPhone,
-        notes: contactNotes,
-      })
-        .then(res => {
-          if (res?.success && res.contact) {
-            setProjects(prev =>
-              prev.map(p =>
-                p.id === projectId
-                  ? { ...p, contacts: p.contacts.map(c => (c.id === targetContactId ? res.contact : c)) }
-                  : p
-              )
-            );
+            } catch (retryErr: any) {
+              err = retryErr;
+            }
           }
-        })
-        .catch(() => { /* keep local update */ });
-      addToast({ type: 'success', title: 'Contact updated' });
-    } else {
-      const tempContactId = genId('ct');
-      const newContact: ProjectContact = {
-        id: tempContactId,
-        name: contactName,
-        phone: contactPhone,
-        notes: contactNotes,
-        createdAt: new Date().toISOString(),
-      };
-      setProjects(prev =>
-        prev.map(p =>
-          p.id === projectId
-            ? { ...p, contacts: [...p.contacts, newContact], updatedAt: new Date().toISOString() }
-            : p
-        )
-      );
-      CloudflareApi.addProjectContact(projectId, {
-        name: contactName,
-        phone: contactPhone,
-        notes: contactNotes,
-        createdBy: currentUser?.id,
-      })
-        .then(res => {
-          if (res?.success && res.contact) {
-            setProjects(prev =>
-              prev.map(p =>
-                p.id === projectId
-                  ? { ...p, contacts: p.contacts.map(c => (c.id === tempContactId ? res.contact : c)) }
-                  : p
-              )
-            );
-          }
-        })
-        .catch(() => { /* keep local contact */ });
-      addToast({ type: 'success', title: 'Contact added' });
+          setProjects(prev =>
+            prev.map(p =>
+              p.id === projectId
+                ? { ...p, contacts: [...p.contacts, fallbackContact], updatedAt: new Date().toISOString() }
+                : p
+            )
+          );
+          markProjectUnsynced(projectId);
+          if (isAuthErr(err)) setAuthSyncNeeded(true);
+          addToast({
+            type: 'error',
+            title: 'Contact saved locally — DB sync failed',
+            description: err?.message || 'Could not reach database.',
+          });
+        }
+      }
+      resetContactForm();
+    } finally {
+      setSavingContact(false);
     }
-    resetContactForm();
   };
 
-  const handleDeleteContact = () => {
+  const handleDeleteContact = async () => {
     if (!openProject || !deletingContactId) return;
     const projectId = openProject.id;
     const contactId = deletingContactId;
-    setProjects(prev =>
-      prev.map(p =>
-        p.id === projectId
-          ? { ...p, contacts: p.contacts.filter(c => c.id !== contactId), updatedAt: new Date().toISOString() }
-          : p
-      )
-    );
     setDeletingContactId(null);
-    CloudflareApi.deleteProjectContact(projectId, contactId).catch(() => { /* local delete already applied */ });
-    addToast({ type: 'info', title: 'Contact removed' });
+
+    try {
+      await CloudflareApi.deleteProjectContact(projectId, contactId);
+      setProjects(prev =>
+        prev.map(p =>
+          p.id === projectId
+            ? { ...p, contacts: p.contacts.filter(c => c.id !== contactId), updatedAt: new Date().toISOString() }
+            : p
+        )
+      );
+      addToast({ type: 'info', title: 'Contact removed from database' });
+    } catch (err: any) {
+      if (err?.status === 404 || unsyncedProjectIds.includes(projectId)) {
+        setProjects(prev =>
+          prev.map(p =>
+            p.id === projectId
+              ? { ...p, contacts: p.contacts.filter(c => c.id !== contactId), updatedAt: new Date().toISOString() }
+              : p
+          )
+        );
+        addToast({ type: 'info', title: 'Contact removed' });
+      } else {
+        if (isAuthErr(err)) setAuthSyncNeeded(true);
+        addToast({
+          type: 'error',
+          title: 'Failed to delete contact from database',
+          description: err?.message || 'Please try again.',
+        });
+      }
+    }
   };
 
   // ─────────────────────────────────────────────────────────
@@ -630,7 +982,7 @@ export const Projects: React.FC = () => {
   };
 
   const handleConfirmExcelImport = async () => {
-    if (!openProject) return;
+    if (!openProject || isImportingContacts) return;
     const readyRows = importRows.filter(r => r.status === 'READY');
     if (readyRows.length === 0) {
       setIsImportModalOpen(false);
@@ -638,58 +990,111 @@ export const Projects: React.FC = () => {
     }
 
     setIsImportingContacts(true);
-    const projectId = openProject.id;
+    let projectId = openProject.id;
+    const projectName = openProject.name;
     const ts = new Date().toISOString();
 
-    const newContacts: ProjectContact[] = readyRows.map((r, idx) => ({
-      id: `${genId('ct')}_${idx}`,
-      name: r.name,
-      phone: r.normalizedPhone || r.phone,
-      notes: r.notes,
-      createdAt: ts,
-    }));
+    try {
+      // Ensure parent project exists in D1 first if it was local-only
+      if (unsyncedProjectIds.includes(projectId)) {
+        try {
+          const syncedProj = await pushLocalProjectToDb(openProject);
+          projectId = syncedProj.id;
+        } catch {
+          // Proceed and report DB failure clearly below
+        }
+      }
 
-    setProjects(prev =>
-      prev.map(p =>
-        p.id === projectId
-          ? { ...p, contacts: [...p.contacts, ...newContacts], updatedAt: ts }
-          : p
-      )
-    );
+      const addedContacts: ProjectContact[] = [];
+      let dbSavedCount = 0;
+      let dbFailedCount = 0;
+      let firstErr = '';
 
-    // Sync to Cloudflare D1 in background (best-effort)
-    Promise.allSettled(
-      newContacts.map(c =>
-        CloudflareApi.addProjectContact(projectId, {
-          name: c.name,
-          phone: c.phone,
-          notes: c.notes,
-          createdBy: currentUser?.id,
-        }).then(res => {
-          if (res?.success && res.contact) {
-            setProjects(prev =>
-              prev.map(p =>
-                p.id === projectId
-                  ? { ...p, contacts: p.contacts.map(existing => (existing.id === c.id ? res.contact : existing)) }
-                  : p
-              )
-            );
+      // Upload in controlled batches of 5 to respect Cloudflare D1 concurrency
+      const BATCH_SIZE = 5;
+      for (let i = 0; i < readyRows.length; i += BATCH_SIZE) {
+        const chunk = readyRows.slice(i, i + BATCH_SIZE);
+        const results = await Promise.all(
+          chunk.map(async (r, idx) => {
+            const localId = `${genId('ct')}_${i + idx}`;
+            const phone = r.normalizedPhone || normalizePhone(r.phone);
+            try {
+              const res = await CloudflareApi.addProjectContact(projectId, {
+                id: localId,
+                name: r.name,
+                phone,
+                notes: r.notes,
+                createdBy: currentUser?.id,
+              });
+              if (res?.success && res.contact) {
+                return { ok: true as const, contact: res.contact as ProjectContact };
+              }
+              throw new Error('Server rejected contact');
+            } catch (err: any) {
+              return {
+                ok: false as const,
+                err,
+                contact: {
+                  id: localId,
+                  name: r.name,
+                  phone,
+                  notes: r.notes,
+                  createdAt: ts,
+                } as ProjectContact,
+              };
+            }
+          })
+        );
+
+        for (const item of results) {
+          addedContacts.push(item.contact);
+          if (item.ok) {
+            dbSavedCount++;
+          } else {
+            dbFailedCount++;
+            if (!firstErr) firstErr = item.err?.message || 'Database error';
+            if (isAuthErr(item.err)) setAuthSyncNeeded(true);
           }
-        })
-      )
-    ).catch(() => { /* local contacts already saved */ });
+        }
+      }
 
-    const skippedCount = importRows.length - readyRows.length;
-    addToast({
-      type: 'success',
-      title: `${readyRows.length} contacts zimeingizwa`,
-      description: skippedCount > 0 ? `${skippedCount} zilirukwa (zimejirudia au batili).` : `Zimeongezwa kwenye "${openProject.name}".`,
-    });
+      setProjects(prev =>
+        prev.map(p =>
+          p.id === projectId
+            ? { ...p, contacts: [...p.contacts, ...addedContacts], updatedAt: new Date().toISOString() }
+            : p
+        )
+      );
 
-    setIsImportingContacts(false);
-    setIsImportModalOpen(false);
-    setImportRows([]);
-    setImportFileName('');
+      if (dbFailedCount > 0) {
+        markProjectUnsynced(projectId);
+        setSyncError(firstErr);
+        addToast({
+          type: dbSavedCount > 0 ? 'info' : 'error',
+          title:
+            dbSavedCount > 0
+              ? `${dbSavedCount} saved to DB, ${dbFailedCount} local only`
+              : `${readyRows.length} contacts saved locally — DB sync failed`,
+          description: firstErr || 'Check your connection or sign in again.',
+        });
+      } else {
+        setAuthSyncNeeded(false);
+        const skippedCount = importRows.length - readyRows.length;
+        addToast({
+          type: 'success',
+          title: `${dbSavedCount} contacts saved to database`,
+          description:
+            skippedCount > 0
+              ? `${skippedCount} skipped (duplicates or invalid).`
+              : `Added to "${projectName}".`,
+        });
+      }
+    } finally {
+      setIsImportingContacts(false);
+      setIsImportModalOpen(false);
+      setImportRows([]);
+      setImportFileName('');
+    }
   };
 
   // ─────────────────────────────────────────────────────────
@@ -1037,10 +1442,35 @@ export const Projects: React.FC = () => {
         </div>
 
         {activeTab === 'projects' && (
-          <button onClick={openCreateProject}
-            className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition">
-            <Plus className="w-4 h-4" /> New Project
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            {unsyncedProjectIds.length > 0 && (
+              <button
+                onClick={handleSyncAllUnsynced}
+                disabled={syncingUnsynced}
+                className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+                title="Push local unsynced projects to Cloudflare D1"
+              >
+                {syncingUnsynced ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5" />
+                )}
+                Sync {unsyncedProjectIds.length} to DB
+              </button>
+            )}
+            <button
+              onClick={() => fetchProjectsFromCloud(true)}
+              disabled={loadingData}
+              className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-50"
+              title="Refresh projects from database"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} /> Refresh
+            </button>
+            <button onClick={openCreateProject}
+              className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition">
+              <Plus className="w-4 h-4" /> New Project
+            </button>
+          </div>
         )}
         {activeTab === 'messages' && (
           <button onClick={openCreateTemplate}
@@ -1088,6 +1518,41 @@ export const Projects: React.FC = () => {
         ═══════════════════════════════════════════════ */}
         {activeTab === 'projects' && (
           <>
+            {authSyncNeeded && (
+              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-amber-200">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold text-amber-300">Database sign-in required</div>
+                    <div className="text-[11px] text-amber-200/80 mt-0.5">
+                      Your session does not have a live database token yet. Sign out and sign in again so projects and contacts save directly to the database.
+                    </div>
+                  </div>
+                </div>
+                <button
+                  onClick={logout}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition shrink-0"
+                >
+                  Sign Out &amp; Sign In Again
+                </button>
+              </div>
+            )}
+
+            {!authSyncNeeded && syncError && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{syncError}</span>
+                </div>
+                <button
+                  onClick={() => fetchProjectsFromCloud(true)}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
             {/* Search */}
             <div className="relative max-w-md">
               <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
@@ -1114,7 +1579,8 @@ export const Projects: React.FC = () => {
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {filteredProjects.map(p => {
-                  const c = COLOR_MAP[p.color];
+                  const c = COLOR_MAP[p.color] || COLOR_MAP.emerald;
+                  const isUnsynced = unsyncedProjectIds.includes(p.id);
                   return (
                     <div
                       key={p.id}
@@ -1122,8 +1588,15 @@ export const Projects: React.FC = () => {
                       onClick={() => setOpenProjectDetailId(p.id)}
                     >
                       <div className="flex items-start justify-between gap-2 mb-2">
-                        <div className={`p-2 rounded-lg ${c.bg} ${c.text} border ${c.border}`}>
-                          <FolderKanban className="w-4 h-4" />
+                        <div className="flex items-center gap-2">
+                          <div className={`p-2 rounded-lg ${c.bg} ${c.text} border ${c.border}`}>
+                            <FolderKanban className="w-4 h-4" />
+                          </div>
+                          {isUnsynced && (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-semibold">
+                              Local only
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1"
                           onClick={e => e.stopPropagation()}>
@@ -1482,9 +1955,10 @@ export const Projects: React.FC = () => {
                   className="px-4 py-2 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition">
                   Cancel
                 </button>
-                <button type="submit"
-                  className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-sm transition">
-                  {editingProject ? 'Save Changes' : 'Create Project'}
+                <button type="submit" disabled={savingProject}
+                  className="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5 disabled:opacity-50">
+                  {savingProject && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {savingProject ? 'Saving...' : editingProject ? 'Save Changes' : 'Create Project'}
                 </button>
               </div>
             </form>
@@ -1631,9 +2105,10 @@ export const Projects: React.FC = () => {
                       className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400 hover:text-white hover:bg-slate-800">
                       Cancel
                     </button>
-                    <button type="submit"
-                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">
-                      {editingContactId ? 'Update' : 'Add'}
+                    <button type="submit" disabled={savingContact}
+                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50">
+                      {savingContact && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {savingContact ? 'Saving...' : editingContactId ? 'Update' : 'Add'}
                     </button>
                   </div>
                 </form>
