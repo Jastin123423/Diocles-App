@@ -32,6 +32,9 @@ const toBase64 = (v: string) => btoa(v);
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
+// ─────────────────────────────────────────────────────────────
+// MODIFIED: Robust Beem success detection + rich logging
+// ─────────────────────────────────────────────────────────────
 async function sendOne(params: {
   apiKey: string;
   secretKey: string;
@@ -47,6 +50,7 @@ async function sendOne(params: {
     recipients: [{ recipient_id: 1, dest_addr: params.phone }],
   };
   const auth = toBase64(`${params.apiKey}:${params.secretKey}`);
+
   try {
     const res = await fetch(BEEM_ENDPOINT, {
       method: 'POST',
@@ -56,14 +60,47 @@ async function sendOne(params: {
       },
       body: JSON.stringify(payload),
     });
+
     const raw = await res.text();
     let parsed: any = null;
     try { parsed = JSON.parse(raw); } catch { parsed = { raw }; }
+
+    // ── Robust success detection ──
+    // Beem SUCCESS shape:
+    //   { successful: true, request_id: "...", code: 100, message: "Message Submitted Successfully" }
+    // Beem FAILURE shape:
+    //   { successful: false, code: 4xx, message: "Invalid source address" } or HTTP !ok
+    const httpOk = res.ok;
+    const beemExplicitFailure =
+      parsed?.successful === false ||
+      parsed?.success === false ||
+      (typeof parsed?.code === 'number' && parsed.code >= 400);
+
+    const isSuccess = httpOk && !beemExplicitFailure;
+
+    // Rich server-side logging (visible in Cloudflare Pages → Functions → Real-time Logs)
+    if (isSuccess) {
+      console.log(`[send-bulk-sms] OK → ${params.phone} via "${params.sourceAddr}"`, {
+        httpStatus: res.status,
+        beemCode: parsed?.code,
+        beemMessage: parsed?.message,
+        requestId: parsed?.request_id,
+      });
+    } else {
+      console.error(`[send-bulk-sms] FAIL → ${params.phone} via "${params.sourceAddr}"`, {
+        httpStatus: res.status,
+        beemResponse: parsed,
+      });
+    }
+
     return {
-      ok: res.ok && !parsed?.error,
-      error: !res.ok ? parsed?.message || parsed?.error_description || 'SMS gateway rejected request' : undefined,
+      ok: isSuccess,
+      error: !isSuccess
+        ? parsed?.message || parsed?.error_description || parsed?.raw || `HTTP ${res.status}`
+        : undefined,
     };
   } catch (err: any) {
+    console.error(`[send-bulk-sms] NETWORK ERROR → ${params.phone}:`, err?.message);
     return { ok: false, error: err?.message || 'Network error' };
   }
 }
