@@ -1,11 +1,6 @@
 // functions/api/send-bulk-sms.ts
 // POST /api/send-bulk-sms
 // Body: { projectId, sender, body }
-// - Verifies authenticated caller
-// - Loads project + contacts from D1
-// - Replaces {name} per recipient
-// - Sends via Beem using server-side env secrets, 1s delay between sends
-// - Returns { success, stats, status, results }
 
 import {
   D1Database,
@@ -32,9 +27,6 @@ const toBase64 = (v: string) => btoa(v);
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-// ─────────────────────────────────────────────────────────────
-// MODIFIED: Robust Beem success detection + rich logging
-// ─────────────────────────────────────────────────────────────
 async function sendOne(params: {
   apiKey: string;
   secretKey: string;
@@ -65,11 +57,6 @@ async function sendOne(params: {
     let parsed: any = null;
     try { parsed = JSON.parse(raw); } catch { parsed = { raw }; }
 
-    // ── Robust success detection ──
-    // Beem SUCCESS shape:
-    //   { successful: true, request_id: "...", code: 100, message: "Message Submitted Successfully" }
-    // Beem FAILURE shape:
-    //   { successful: false, code: 4xx, message: "Invalid source address" } or HTTP !ok
     const httpOk = res.ok;
     const beemExplicitFailure =
       parsed?.successful === false ||
@@ -78,7 +65,6 @@ async function sendOne(params: {
 
     const isSuccess = httpOk && !beemExplicitFailure;
 
-    // Rich server-side logging (visible in Cloudflare Pages → Functions → Real-time Logs)
     if (isSuccess) {
       console.log(`[send-bulk-sms] OK → ${params.phone} via "${params.sourceAddr}"`, {
         httpStatus: res.status,
@@ -106,54 +92,83 @@ async function sendOne(params: {
 }
 
 export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
+  let stage = 'start';
   try {
+    // ── Stage 1: auth ──
+    stage = 'requireAuth';
     const auth = await requireAuth(request, env, { requireProjectsPermission: true });
     if (auth.response) return auth.response;
 
+    // ── Stage 2: env check ──
+    stage = 'env-check';
     const apiKey = env.BEEM_API_KEY?.trim();
     const secretKey = env.BEEM_SECRET_KEY?.trim();
     if (!apiKey || !secretKey) {
       return json(
         {
           success: false,
-          error: 'SMS gateway is not configured on the server. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
+          error: 'SMS gateway is not configured. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
+          stage,
         },
         500,
         request
       );
     }
 
+    // ── Stage 3: parse body ──
+    stage = 'parse-body';
     const body: any = await request.json().catch(() => null);
-    if (!body) return json({ success: false, error: 'No data provided' }, 400, request);
+    if (!body) return json({ success: false, error: 'No data provided', stage }, 400, request);
 
+    stage = 'validate';
     const projectId = String(body.projectId || '').trim();
     const sender = String(body.sender || '').trim();
     const template = String(body.body || '').trim();
 
-    if (!projectId) return json({ success: false, error: 'Missing projectId' }, 400, request);
+    if (!projectId) return json({ success: false, error: 'Missing projectId', stage }, 400, request);
     if (!VALID_SENDERS.includes(sender)) {
-      return json({ success: false, error: `Sender "${sender}" not allowed` }, 400, request);
+      return json({ success: false, error: `Sender "${sender}" not allowed`, stage }, 400, request);
     }
-    if (!template) return json({ success: false, error: 'Message body is empty' }, 400, request);
+    if (!template) return json({ success: false, error: 'Message body is empty', stage }, 400, request);
     if (template.length > 1000) {
-      return json({ success: false, error: 'Message body exceeds maximum allowed length' }, 400, request);
+      return json({ success: false, error: 'Message body exceeds maximum allowed length', stage }, 400, request);
     }
 
+    // ── Stage 4: DB access check ──
+    stage = 'db-binding-check';
+    if (!env.DB) {
+      return json(
+        {
+          success: false,
+          error: 'D1 database binding "DB" is not configured for this function. Check Cloudflare Pages → Settings → Functions → D1 bindings.',
+          stage,
+        },
+        500,
+        request
+      );
+    }
+
+    // ── Stage 5: load project ──
+    stage = 'db-query-project';
     const project = await env.DB
       .prepare(`SELECT id, name FROM projects WHERE id = ?`)
       .bind(projectId)
       .first<any>();
-    if (!project) return json({ success: false, error: 'Project not found' }, 404, request);
+    if (!project) return json({ success: false, error: 'Project not found', stage }, 404, request);
 
+    // ── Stage 6: load contacts ──
+    stage = 'db-query-contacts';
     const { results: contacts } = await env.DB
       .prepare(`SELECT id, name, phone FROM project_contacts WHERE project_id = ? ORDER BY created_at ASC`)
       .bind(projectId)
       .all<any>();
 
     if (!contacts || contacts.length === 0) {
-      return json({ success: false, error: 'Project has no contacts' }, 400, request);
+      return json({ success: false, error: 'Project has no contacts', stage }, 400, request);
     }
 
+    // ── Stage 7: send loop ──
+    stage = 'beem-send-loop';
     const results: Array<{
       contactId: string;
       name: string;
@@ -212,6 +227,7 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     const status =
       failedCount === 0 ? 'SENT' : sentCount === 0 ? 'FAILED' : 'PARTIAL';
 
+    stage = 'done';
     return json(
       {
         success: true,
@@ -228,7 +244,17 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       request
     );
   } catch (err: any) {
-    console.error('POST /api/send-bulk-sms error:', err);
-    return json({ success: false, error: 'Failed to dispatch bulk SMS.' }, 500, request);
+    // ── Reveal the REAL error so we can fix it ──
+    console.error(`[send-bulk-sms] CRASH at stage="${stage}":`, err);
+    return json(
+      {
+        success: false,
+        error: err?.message || 'Failed to dispatch bulk SMS.',
+        stage,
+        stack: String(err?.stack || '').slice(0, 800),
+      },
+      500,
+      request
+    );
   }
 };
