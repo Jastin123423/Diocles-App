@@ -21,6 +21,11 @@ type Env = {
 const VALID_SENDERS = ['DIOCLES L', 'P HARDWARE', 'GOBA STNARY'];
 const BEEM_ENDPOINT = 'https://apisms.beem.africa/v1/send';
 
+// ── Hardcoded fallbacks (used when env vars are not set) ──
+const FALLBACK_BEEM_API_KEY = '4594d67f9df36874';
+const FALLBACK_BEEM_SECRET_KEY =
+  'YzRmMjU0OTlhZmFlNTdkODI2ZDAyNWY1YmJkMWYyMWNmZDQ0MDllZGI5MTg2YzE1ZTg5YmE4YTI4NmI1ZTY2Mw==';
+
 export const onRequestOptions: PagesHandler = async ({ request }) => optionsResponse(request);
 
 const toBase64 = (v: string) => btoa(v);
@@ -99,21 +104,10 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     const auth = await requireAuth(request, env, { requireProjectsPermission: true });
     if (auth.response) return auth.response;
 
-    // ── Stage 2: env check ──
+    // ── Stage 2: Beem credentials (env first, then fallback) ──
     stage = 'env-check';
-    const apiKey = env.BEEM_API_KEY?.trim();
-    const secretKey = env.BEEM_SECRET_KEY?.trim();
-    if (!apiKey || !secretKey) {
-      return json(
-        {
-          success: false,
-          error: 'SMS gateway is not configured. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
-          stage,
-        },
-        500,
-        request
-      );
-    }
+    const apiKey = (env.BEEM_API_KEY?.trim()) || FALLBACK_BEEM_API_KEY;
+    const secretKey = (env.BEEM_SECRET_KEY?.trim()) || FALLBACK_BEEM_SECRET_KEY;
 
     // ── Stage 3: parse body ──
     stage = 'parse-body';
@@ -134,13 +128,13 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       return json({ success: false, error: 'Message body exceeds maximum allowed length', stage }, 400, request);
     }
 
-    // ── Stage 4: DB access check ──
+    // ── Stage 4: DB binding check ──
     stage = 'db-binding-check';
     if (!env.DB) {
       return json(
         {
           success: false,
-          error: 'D1 database binding "DB" is not configured for this function. Check Cloudflare Pages → Settings → Functions → D1 bindings.',
+          error: 'D1 database binding "DB" is not configured. Check Cloudflare Pages → Settings → Functions → D1 bindings.',
           stage,
         },
         500,
@@ -244,7 +238,6 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       request
     );
   } catch (err: any) {
-    // ── Reveal the REAL error so we can fix it ──
     console.error(`[send-bulk-sms] CRASH at stage="${stage}":`, err);
     return json(
       {
