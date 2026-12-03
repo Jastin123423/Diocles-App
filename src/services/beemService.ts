@@ -82,6 +82,8 @@ export async function sendBulkSms(params: {
   projectId: string;
   sender: BeemSender;
   body: string;
+  onlyContactIds?: string[];
+  onlyPhones?: string[];
 }): Promise<{
   success: boolean;
   status?: ScheduledMessageStatus;
@@ -95,10 +97,22 @@ export async function sendBulkSms(params: {
   }
 
   try {
+    const payload: Record<string, unknown> = {
+      projectId: params.projectId,
+      sender: params.sender,
+      body: params.body,
+    };
+    if (params.onlyContactIds && params.onlyContactIds.length > 0) {
+      payload.onlyContactIds = params.onlyContactIds;
+    }
+    if (params.onlyPhones && params.onlyPhones.length > 0) {
+      payload.onlyPhones = params.onlyPhones;
+    }
+
     const res = await fetch(`${CloudflareApi.getBaseUrl()}/api/send-bulk-sms`, {
       method: 'POST',
       headers: buildAuthHeaders(),
-      body: JSON.stringify(params),
+      body: JSON.stringify(payload),
     });
 
     const parsed: any = await res.json().catch(() => null);

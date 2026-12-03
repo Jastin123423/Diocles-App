@@ -12,7 +12,10 @@ import {
 type Env = {
   DB?: D1Database;
   BEEM_API_KEY?: string;
+  BEEM_KEY?: string;
   BEEM_SECRET_KEY?: string;
+  BEEM_SECRET?: string;
+  BEEM_API_SECRET?: string;
 };
 
 export const onRequestOptions: PagesHandler = async ({ request }) => optionsResponse(request);
@@ -70,15 +73,21 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     const auth = await requireAuth(request, env);
     if (auth.response) return auth.response;
 
-    const apiKey = env.BEEM_API_KEY?.trim();
-    const secretKey = env.BEEM_SECRET_KEY?.trim();
+    const apiKey = (env.BEEM_API_KEY || env.BEEM_KEY || '').trim();
+    const secretKey = (env.BEEM_SECRET_KEY || env.BEEM_SECRET || env.BEEM_API_SECRET || '').trim();
     if (!apiKey || !secretKey) {
+      const missing = [
+        !apiKey ? 'BEEM_API_KEY' : null,
+        !secretKey ? 'BEEM_SECRET_KEY' : null,
+      ]
+        .filter(Boolean)
+        .join(' and ');
       return json(
         {
           success: false,
-          error: 'SMS gateway is not configured on the server. Set BEEM_API_KEY and BEEM_SECRET_KEY in Cloudflare secrets.',
+          error: `SMS gateway is not configured on the server: missing ${missing}. Add them in Cloudflare Pages -> Settings -> Variables and Secrets, then redeploy.`,
         },
-        500,
+        503,
         request
       );
     }

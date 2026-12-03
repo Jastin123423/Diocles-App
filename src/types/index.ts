@@ -566,3 +566,35 @@ export interface ScheduledMessage {
   createdAt: string;
   createdBy?: string;
 }
+
+export type SentMessageStatus = 'SENT' | 'PARTIAL' | 'FAILED';
+
+export interface SentMessageRecipient {
+  contactId: string;
+  name: string;
+  phone: string;
+  success: boolean;
+  error?: string;
+}
+
+export interface SentMessageRecord {
+  id: string;
+  projectId: string;
+  projectName: string;
+  sender: BeemSender;
+  body: string;
+  sentAt: string;
+  updatedAt?: string;
+  sentBy?: string;
+  sentByName?: string;
+  status: SentMessageStatus;
+  stats: {
+    total: number;
+    sent: number;
+    failed: number;
+  };
+  recipients: SentMessageRecipient[];
+  retryCount?: number;
+  lastRetriedAt?: string;
+}
+
