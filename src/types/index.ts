@@ -423,8 +423,24 @@ export interface DebtRecord {
   preferredSender?: BeemSender | string;
   reminders?: DebtReminderLog[];
   lastReminderSentAt?: string;
+  isFrozen?: boolean;
+  frozenAt?: string;
+  frozenBy?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type DebtAutoNotifyFrequency =
+  | 'OFF'
+  | 'ONCE_PER_2_DAYS'
+  | 'ONCE_PER_DAY'
+  | 'TWICE_PER_DAY';
+
+export interface DebtAutoNotifySettings {
+  frequency: DebtAutoNotifyFrequency;
+  defaultSender: BeemSender;
+  updatedAt?: string;
+  lastRunAt?: string;
 }
 
 export interface DebtSummary {

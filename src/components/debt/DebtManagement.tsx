@@ -1,7 +1,17 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { DebtService } from '../../services/debtService';
-import { DebtRecord, DebtType, DebtStatus, DebtPayment, BEEM_SENDERS, DebtReminderLog } from '../../types';
+import {
+  DebtRecord,
+  DebtType,
+  DebtStatus,
+  DebtPayment,
+  BEEM_SENDERS,
+  BeemSender,
+  DebtReminderLog,
+  DebtAutoNotifyFrequency,
+  DebtAutoNotifySettings,
+} from '../../types';
 import { formatCurrency, formatDate, formatDateTime } from '../../utils/formatters';
 import { formatPriceInput, parsePriceInput } from '../../utils/priceInput';
 import {
@@ -34,8 +44,21 @@ import {
   Send,
   MessageSquare,
   FileDown,
+  BellRing,
+  BellOff,
+  Snowflake,
+  RotateCcw,
+  ArrowLeft,
+  MessageSquareOff,
 } from 'lucide-react';
 import { sendDebtReminder, normalizePhone } from '../../services/beemService';
+import {
+  AUTO_NOTIFY_OPTIONS,
+  getEligibleAutoNotifyDebts,
+  loadAutoNotifySettings,
+  saveAutoNotifySettings,
+  runAutoNotifyCheck,
+} from '../../services/debtAutoNotify';
 import { downloadDebtsPdf } from '../../services/pdfService';
 
 const PAGE_SIZE = 10;
@@ -68,6 +91,16 @@ export const DebtManagement: React.FC = () => {
   const [sendingDebtId, setSendingDebtId] = useState<string | null>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
 
+  // ✅ NEW: Frozen Users page & Auto-Notify state
+  const [showFrozenPage, setShowFrozenPage] = useState(false);
+  const [frozenSearch, setFrozenSearch] = useState('');
+  const [isAutoNotifyModalOpen, setIsAutoNotifyModalOpen] = useState(false);
+  const [autoNotifySettings, setAutoNotifySettings] = useState<DebtAutoNotifySettings>(() =>
+    loadAutoNotifySettings()
+  );
+  const [isRunningAutoNotify, setIsRunningAutoNotify] = useState(false);
+  const [freezeRefreshTick, setFreezeRefreshTick] = useState(0);
+
   // Form State (Create / Edit)
   const [formType, setFormType] = useState<DebtType>('WE_DEMAND');
   const [formName, setFormName] = useState('');
@@ -84,9 +117,58 @@ export const DebtManagement: React.FC = () => {
   const [paymentNote, setPaymentNote] = useState('');
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10));
 
-  // Compute live debts
-  const debts = useMemo(() => DebtService.getAllDebts(currentUser), [dbState.debts, currentUser]);
-  const summary = useMemo(() => DebtService.getSummary(currentUser), [dbState.debts, currentUser]);
+  // Compute live debts (split Demanded vs Frozen)
+  const allDebts = useMemo(
+    () => DebtService.getAllDebts(currentUser),
+    [dbState.debts, currentUser, freezeRefreshTick]
+  );
+  const debts = useMemo(() => allDebts.filter(d => !d.isFrozen), [allDebts]);
+  const frozenDebts = useMemo(
+    () =>
+      allDebts
+        .filter(d => d.isFrozen)
+        .sort(
+          (a, b) =>
+            new Date(b.frozenAt || b.updatedAt || b.createdAt).getTime() -
+            new Date(a.frozenAt || a.updatedAt || a.createdAt).getTime()
+        ),
+    [allDebts]
+  );
+  const filteredFrozenDebts = useMemo(() => {
+    const q = frozenSearch.trim().toLowerCase();
+    if (!q) return frozenDebts;
+    return frozenDebts.filter(
+      d =>
+        d.debtorName.toLowerCase().includes(q) ||
+        (d.productDescription || '').toLowerCase().includes(q) ||
+        (d.contact || '').toLowerCase().includes(q) ||
+        (d.notes || '').toLowerCase().includes(q)
+    );
+  }, [frozenDebts, frozenSearch]);
+
+  const frozenTotalRemaining = useMemo(
+    () =>
+      frozenDebts.reduce((sum, d) => {
+        const rem =
+          d.remainingAmount !== undefined
+            ? d.remainingAmount
+            : d.status === 'PAID'
+            ? 0
+            : Math.max(0, d.amount - (d.paidAmount || 0));
+        return sum + rem;
+      }, 0),
+    [frozenDebts]
+  );
+
+  const eligibleAutoNotifyDebts = useMemo(
+    () => getEligibleAutoNotifyDebts(allDebts),
+    [allDebts]
+  );
+
+  const summary = useMemo(
+    () => DebtService.getSummary(currentUser),
+    [dbState.debts, currentUser, freezeRefreshTick]
+  );
 
   // Filter
   const filteredDebts = useMemo(() => {
@@ -383,10 +465,141 @@ export const DebtManagement: React.FC = () => {
   };
 
   // ─────────────────────────────────────────────────────────
+  // ✅ NEW: Freeze / Unfreeze & Auto-Notify handlers
+  // ─────────────────────────────────────────────────────────
+  const handleFreezeDebt = (debt: DebtRecord) => {
+    if (!currentUser) return;
+    const ok = DebtService.freezeDebt(debt.id, currentUser);
+    if (ok) {
+      setFreezeRefreshTick(t => t + 1);
+      addToast({
+        type: 'info',
+        title: `${debt.debtorName} amesitishwa (Frozen)`,
+        description: 'Amehamishiwa kwenye ukurasa wa Frozen Users na huduma za ujumbe zimezimwa.',
+      });
+    } else {
+      addToast({
+        type: 'error',
+        title: 'Imeshindikana kusitisha',
+        description: 'Huna ruhusa au rekodi haikupatikana.',
+      });
+    }
+  };
+
+  const handleUnfreezeDebt = (debt: DebtRecord) => {
+    if (!currentUser) return;
+    const ok = DebtService.unfreezeDebt(debt.id, currentUser);
+    if (ok) {
+      setFreezeRefreshTick(t => t + 1);
+      addToast({
+        type: 'success',
+        title: `${debt.debtorName} amerudishwa kwenye orodha`,
+        description: 'Amerudi kwenye orodha ya wanaodaiwa na huduma za ujumbe zimewashwa tena.',
+      });
+    } else {
+      addToast({
+        type: 'error',
+        title: 'Imeshindikana kurudisha',
+        description: 'Huna ruhusa au rekodi haikupatikana.',
+      });
+    }
+  };
+
+  const triggerAutoNotifyRun = async (
+    config: DebtAutoNotifySettings,
+    ignoreCooldown = false
+  ) => {
+    if (!currentUser || config.frequency === 'OFF') return;
+    setIsRunningAutoNotify(true);
+    try {
+      const result = await runAutoNotifyCheck({
+        currentUser,
+        currencySymbol: settings.currencySymbol,
+        settingsOverride: config,
+        ignoreCooldown,
+      });
+      setAutoNotifySettings(loadAutoNotifySettings());
+      setFreezeRefreshTick(t => t + 1);
+
+      if (result.skippedReason === 'IN_PROGRESS') {
+        addToast({ type: 'info', title: 'Auto-Notify tayari inaendelea kutuma...' });
+        return;
+      }
+
+      if (result.eligibleCount === 0) {
+        addToast({
+          type: 'info',
+          title: 'Auto-Notify imewashwa',
+          description: 'Hakuna mteja anayetakiwa kulipa leo au aliyechelewa (wateja waliositishwa hawatumwi ujumbe).',
+        });
+      } else if (result.sent > 0) {
+        addToast({
+          type: 'success',
+          title: `Auto-Notify: Ujumbe ${result.sent} umetumwa`,
+          description:
+            result.failed > 0
+              ? `${result.sent} wamepokea, ${result.failed} wameshindikana.`
+              : `Wateja ${result.sent} wanaotakiwa kulipa leo/waliochelewa wametumiwa kikumbusho.`,
+        });
+      } else if (result.failed > 0) {
+        addToast({
+          type: 'error',
+          title: 'Auto-Notify: Ujumbe umeshindikana',
+          description: `Ujumbe ${result.failed} umeshindwa kutumwa. Hakikisha mipangilio ya Beem SMS.`,
+        });
+      } else if (result.alreadyNotified > 0) {
+        addToast({
+          type: 'info',
+          title: 'Auto-Notify imesasishwa',
+          description: `Wateja ${result.alreadyNotified} tayari walishatumiwa kikumbusho ndani ya muda uliowekwa.`,
+        });
+      }
+    } finally {
+      setIsRunningAutoNotify(false);
+    }
+  };
+
+  const handleSelectAutoNotifyFrequency = async (frequency: DebtAutoNotifyFrequency) => {
+    const saved = saveAutoNotifySettings({
+      ...autoNotifySettings,
+      frequency,
+    });
+    setAutoNotifySettings(saved);
+
+    if (frequency === 'OFF') {
+      addToast({
+        type: 'info',
+        title: 'Auto-Notify imezimwa',
+        description: 'Vikumbusho vya SMS vitatumwa kwa mkono pekee.',
+      });
+      return;
+    }
+
+    // Immediately dispatch to customers due today or overdue (excluding frozen customers)
+    await triggerAutoNotifyRun(saved, false);
+  };
+
+  const handleChangeAutoNotifySender = (defaultSender: BeemSender) => {
+    const saved = saveAutoNotifySettings({
+      ...autoNotifySettings,
+      defaultSender,
+    });
+    setAutoNotifySettings(saved);
+  };
+
+  // ─────────────────────────────────────────────────────────
   // ✅ NEW: Send reminder
   // ─────────────────────────────────────────────────────────
   const handleSendReminder = async (debt: DebtRecord) => {
     if (!currentUser) return;
+    if (debt.isFrozen) {
+      addToast({
+        type: 'info',
+        title: 'Huduma za ujumbe zimezimwa',
+        description: 'Mteja huyu yupo kwenye Frozen Users. Mrudishe kwenye orodha ya madeni kwanza ili kutuma ujumbe.',
+      });
+      return;
+    }
     if (debt.type !== 'WE_DEMAND') {
       addToast({
         type: 'info',
@@ -652,6 +865,17 @@ export const DebtManagement: React.FC = () => {
               <Edit2 className="w-3.5 h-3.5" />
             </button>
 
+            {/* ✅ Freeze icon near Trash icon — moves customer to Frozen Users page & turns SMS off */}
+            {!isPaid && !debt.isFrozen && (
+              <button
+                onClick={() => handleFreezeDebt(debt)}
+                className="p-1.5 rounded hover:bg-cyan-900/40 text-cyan-400 hover:text-cyan-300 transition"
+                title="Freeze / Hamishia kwenye Wateja Waliositishwa (SMS Zitazimwa)"
+              >
+                <Snowflake className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             {isAdmin && (
               <button
                 onClick={() => setDeletingDebt(debt)}
@@ -683,55 +907,329 @@ export const DebtManagement: React.FC = () => {
     </thead>
   );
 
+  const activeAutoNotifyOption =
+    AUTO_NOTIFY_OPTIONS.find(o => o.value === autoNotifySettings.frequency) ||
+    AUTO_NOTIFY_OPTIONS[0];
+  const isAutoNotifyOn = autoNotifySettings.frequency !== 'OFF';
+
   return (
     <div id="debt-management-page" className="flex-1 flex flex-col h-full overflow-hidden bg-slate-950 text-slate-100">
       {/* Header */}
       <header className="p-4 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
-          <div className="flex items-center gap-2">
-            <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-              <FileText className="w-5 h-5" />
+          {showFrozenPage ? (
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowFrozenPage(false)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
+                title="Rudi kwenye Orodha ya Madeni"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+              <div className="p-1.5 rounded-lg bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
+                <Snowflake className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-base font-bold text-white flex items-center gap-2">
+                  Wateja Waliositishwa (Frozen Users)
+                  <span className="text-xs font-mono font-normal text-cyan-300 tabular-nums">
+                    ({frozenDebts.length})
+                  </span>
+                </h1>
+                <p className="text-xs text-slate-400">
+                  Huduma za ujumbe (SMS na Auto-Notify) zimezimwa kwa wateja wote hapa
+                </p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-base font-bold text-white flex items-center gap-2">
-                Usimamizi wa Madeni (Debt Ledger)
-                <span className="text-xs font-normal text-slate-400">/ Partial & Full Settlements</span>
-              </h1>
-              <p className="text-xs text-slate-400">
-                Daftari huru la kurekodi wanaotudai (Tunadai) na tunaowadai (Wanatudai)
-              </p>
+          ) : (
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                <FileText className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-base font-bold text-white flex items-center gap-2">
+                  Usimamizi wa Madeni (Debt Ledger)
+                  <span className="text-xs font-normal text-slate-400">/ Partial &amp; Full Settlements</span>
+                </h1>
+                <p className="text-xs text-slate-400">
+                  Daftari huru la kurekodi wanaotudai (Tunadai) na tunaowadai (Wanatudai)
+                </p>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {/* ✅ Auto-Notify Icon Button */}
           <button
-            onClick={handleDownloadPdf}
-            disabled={downloadingPdf}
-            className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
-            title="Pakua Ripoti ya Madeni (PDF)"
+            type="button"
+            onClick={() => setIsAutoNotifyModalOpen(true)}
+            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 shadow-sm whitespace-nowrap transition ${
+              isAutoNotifyOn
+                ? 'bg-blue-600/20 hover:bg-blue-600/30 border-blue-500/50 text-blue-200'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+            }`}
+            title="Mipangilio ya Auto-Notify SMS"
           >
-            {downloadingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4 text-blue-400" />}
-            <span>Download PDF</span>
+            {isRunningAutoNotify ? (
+              <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+            ) : isAutoNotifyOn ? (
+              <BellRing className="w-4 h-4 text-blue-400" />
+            ) : (
+              <BellOff className="w-4 h-4 text-slate-400" />
+            )}
+            <span>Auto-Notify: {activeAutoNotifyOption.shortLabel}</span>
           </button>
+
+          {/* ✅ Frozen Users Page Toggle Button */}
           <button
-            onClick={() => openCreateModal('WE_DEMAND')}
-            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+            type="button"
+            onClick={() => setShowFrozenPage(v => !v)}
+            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 shadow-sm whitespace-nowrap transition ${
+              showFrozenPage
+                ? 'bg-cyan-600 hover:bg-cyan-500 border-cyan-500 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-cyan-300'
+            }`}
+            title="Fungua ukurasa wa Wateja Waliositishwa (Frozen Users)"
           >
-            <Plus className="w-4 h-4" />
-            <span>+ Tunadai (Wateja)</span>
+            <Snowflake className="w-4 h-4" />
+            <span className="tabular-nums">
+              {showFrozenPage ? 'Back to Demanded' : `Frozen (${frozenDebts.length})`}
+            </span>
           </button>
-          <button
-            onClick={() => openCreateModal('THEY_DEMAND')}
-            className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
-          >
-            <Plus className="w-4 h-4" />
-            <span>+ Wanatudai (Watoa Huduma)</span>
-          </button>
+
+          {!showFrozenPage && (
+            <>
+              <button
+                onClick={handleDownloadPdf}
+                disabled={downloadingPdf}
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+                title="Pakua Ripoti ya Madeni (PDF)"
+              >
+                {downloadingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4 text-blue-400" />}
+                <span>Download PDF</span>
+              </button>
+              <button
+                onClick={() => openCreateModal('WE_DEMAND')}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+              >
+                <Plus className="w-4 h-4" />
+                <span>+ Tunadai (Wateja)</span>
+              </button>
+              <button
+                onClick={() => openCreateModal('THEY_DEMAND')}
+                className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+              >
+                <Plus className="w-4 h-4" />
+                <span>+ Wanatudai (Watoa Huduma)</span>
+              </button>
+            </>
+          )}
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      {showFrozenPage ? (
+        /* ═══════════════════════════════════════════════════════════
+           FROZEN USERS PAGE (Messaging Services strictly OFF)
+           ═══════════════════════════════════════════════════════════ */
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {/* Messaging OFF Banner */}
+          <div className="p-3.5 rounded-xl bg-cyan-950/30 border border-cyan-500/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs">
+              <MessageSquareOff className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold text-cyan-200">
+                  Messaging Services OFF for Frozen Customers
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Customers listed here are removed from the demanded list and will NOT receive Auto-Notify or manual SMS reminders until returned to the demanded list.
+                </div>
+              </div>
+            </div>
+            <div className="text-right text-xs tabular-nums shrink-0">
+              <div className="text-slate-400">Frozen Outstanding Balance</div>
+              <div className="font-mono font-bold text-cyan-300 text-sm">
+                {formatCurrency(frozenTotalRemaining, settings.currencySymbol)}
+              </div>
+            </div>
+          </div>
+
+          {/* Search Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[220px] max-w-md">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                placeholder="Tafuta mteja aliyesitishwa kwa jina, simu, bidhaa..."
+                value={frozenSearch}
+                onChange={e => setFrozenSearch(e.target.value)}
+                className="w-full bg-slate-900 text-xs text-white pl-9 pr-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-cyan-500"
+              />
+              {frozenSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFrozenSearch('')}
+                  className="absolute right-2.5 top-2.5 text-slate-500 hover:text-slate-300"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowFrozenPage(false)}
+              className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Return to Demanded List
+            </button>
+          </div>
+
+          {/* Frozen Users Table */}
+          <div className="bg-slate-900/90 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-950/80 text-slate-400 font-semibold uppercase text-[10px] tracking-wider">
+                    <th className="py-3 px-4">Aina</th>
+                    <th className="py-3 px-4">Mteja</th>
+                    <th className="py-3 px-4">Bidhaa / Maelezo</th>
+                    <th className="py-3 px-4">Jumla</th>
+                    <th className="py-3 px-4">Salio</th>
+                    <th className="py-3 px-4">Tarehe ya Kulipa</th>
+                    <th className="py-3 px-4">Frozen / SMS</th>
+                    <th className="py-3 px-4 text-right">Vitendo</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {filteredFrozenDebts.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-slate-500">
+                        <Snowflake className="w-8 h-8 mx-auto mb-2 opacity-30 text-cyan-400" />
+                        <div className="font-medium text-slate-300">
+                          {frozenDebts.length === 0
+                            ? 'Hakuna wateja waliositishwa (No Frozen Users)'
+                            : 'Hakuna mteja aliyepatikana kwa utafutaji huo'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-1">
+                          Bonyeza alama ya barafu (Snowflake) karibu na alama ya kufuta kwenye orodha ya madeni ili kumhamishia mteja hapa.
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredFrozenDebts.map(debt => {
+                      const paidAmt = debt.paidAmount || 0;
+                      const remainingAmt =
+                        debt.remainingAmount !== undefined
+                          ? debt.remainingAmount
+                          : Math.max(0, debt.amount - paidAmt);
+                      const isAdmin = currentUser?.role === 'ADMIN';
+
+                      return (
+                        <tr key={debt.id} className="hover:bg-slate-850/60 transition">
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            {debt.type === 'WE_DEMAND' ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-400 text-[11px] font-semibold">
+                                <ArrowDownLeft className="w-3 h-3" /> Tunadai
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-amber-400 text-[11px] font-semibold">
+                                <ArrowUpRight className="w-3 h-3" /> Wanatudai
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 font-semibold text-white">
+                            <div>{debt.debtorName}</div>
+                            {debt.contact && (
+                              <div className="flex items-center gap-1 font-mono text-[11px] text-slate-400 font-normal mt-0.5">
+                                <Phone className="w-3 h-3 text-slate-500" />
+                                <span>{debt.contact}</span>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-300">
+                            <div className="font-medium max-w-xs truncate">
+                              {debt.productDescription || '—'}
+                            </div>
+                            {debt.notes && (
+                              <div className="text-[10px] text-slate-500 truncate max-w-xs">
+                                {debt.notes}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                            {formatCurrency(debt.amount, settings.currencySymbol)}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono tabular-nums font-bold text-cyan-300 whitespace-nowrap">
+                            {formatCurrency(remainingAmt, settings.currencySymbol)}
+                          </td>
+                          <td className="py-3.5 px-4 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                            {debt.dueDate ? formatDate(debt.dueDate) : 'Haina tarehe'}
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5 text-cyan-300 font-semibold text-[11px]">
+                              <MessageSquareOff className="w-3.5 h-3.5 text-cyan-400" />
+                              <span>SMS OFF</span>
+                            </div>
+                            {debt.frozenAt && (
+                              <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
+                                {formatDateTime(debt.frozenAt)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleUnfreezeDebt(debt)}
+                                className="px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition"
+                                title="Rudisha kwenye orodha ya wanaodaiwa na uwashe SMS"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Return to Demanded</span>
+                              </button>
+                              {debt.payments && debt.payments.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setViewingHistoryDebt(debt)}
+                                  className="p-1.5 rounded hover:bg-slate-800 text-blue-400 hover:text-blue-300 transition"
+                                  title="Historia ya Malipo"
+                                >
+                                  <History className="w-4 h-4" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(debt)}
+                                className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition"
+                                title="Hariri rekodi"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => setDeletingDebt(debt)}
+                                  className="p-1.5 rounded hover:bg-rose-900/40 text-slate-400 hover:text-rose-400 transition"
+                                  title="Futa rekodi (Admin only)"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
         {/* Summary KPI cards */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* WE DEMAND */}
@@ -1023,6 +1521,156 @@ export const DebtManagement: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
+
+      {/* AUTO-NOTIFY SETTINGS MODAL */}
+      {isAutoNotifyModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+          <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="p-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <BellRing className="w-4 h-4 text-blue-400" />
+                <div>
+                  <h3 className="font-bold text-sm text-white">
+                    Auto-Notify SMS Settings
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Automatically send SMS reminders to due-today and overdue customers
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsAutoNotifyModalOpen(false)}
+                className="text-slate-400 hover:text-white p-1 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5 text-xs">
+              {/* Frequency Options */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Automatic Reminder Frequency
+                </label>
+                <div className="space-y-2">
+                  {AUTO_NOTIFY_OPTIONS.map(opt => {
+                    const selected = autoNotifySettings.frequency === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={isRunningAutoNotify}
+                        onClick={() => handleSelectAutoNotifyFrequency(opt.value)}
+                        className={`w-full text-left p-3 rounded-lg border flex items-start justify-between gap-3 transition disabled:opacity-60 ${
+                          selected
+                            ? 'bg-blue-600/15 border-blue-500 text-white'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-semibold text-xs text-white flex items-center gap-2">
+                            <span>{opt.label}</span>
+                            {selected && (
+                              <span className="text-[10px] font-semibold text-blue-300">
+                                · Active
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            {opt.description}
+                          </div>
+                        </div>
+                        <div
+                          className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 mt-0.5 ${
+                            selected ? 'border-blue-400 bg-blue-500 text-white' : 'border-slate-600'
+                          }`}
+                        >
+                          {selected && <Check className="w-2.5 h-2.5" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Default Sender Fallback */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Default Beem Sender (used if a debt has no sender set)
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {BEEM_SENDERS.map(senderName => {
+                    const active = autoNotifySettings.defaultSender === senderName;
+                    return (
+                      <button
+                        key={senderName}
+                        type="button"
+                        onClick={() => handleChangeAutoNotifySender(senderName)}
+                        className={`py-2 px-2 rounded-lg border text-[11px] font-semibold transition ${
+                          active
+                            ? 'bg-blue-600/20 border-blue-500 text-blue-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        {senderName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Live Eligible Summary */}
+              <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Due Today / Overdue Eligible Customers:</span>
+                  <span className="font-mono font-bold text-emerald-400 tabular-nums">
+                    {eligibleAutoNotifyDebts.length}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Frozen Customers (SMS OFF):</span>
+                  <span className="font-mono font-bold text-cyan-400 tabular-nums">
+                    {frozenDebts.length}
+                  </span>
+                </div>
+                {autoNotifySettings.lastRunAt && (
+                  <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+                    <span className="text-slate-500">Last Auto-Send Check:</span>
+                    <span className="font-mono text-slate-300 tabular-nums">
+                      {formatDateTime(autoNotifySettings.lastRunAt)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  disabled={!isAutoNotifyOn || isRunningAutoNotify || eligibleAutoNotifyDebts.length === 0}
+                  onClick={() => triggerAutoNotifyRun(autoNotifySettings, true)}
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-40"
+                >
+                  {isRunningAutoNotify ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isRunningAutoNotify ? 'Sending...' : 'Send Now to Eligible'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsAutoNotifyModalOpen(false)}
+                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* CREATE / EDIT DEBT MODAL */}
       {isCreateModalOpen && (

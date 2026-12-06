@@ -29,7 +29,12 @@ export class NotificationService {
 
     // 1. Process Debts
     debts.forEach(debt => {
-      if (debt.status === 'PAID' || debt.status === 'CANCELLED' || debt.status === 'ARCHIVED') {
+      if (
+        debt.isFrozen ||
+        debt.status === 'PAID' ||
+        debt.status === 'CANCELLED' ||
+        debt.status === 'ARCHIVED'
+      ) {
         return;
       }
 

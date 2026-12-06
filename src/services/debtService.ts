@@ -2,6 +2,30 @@ import { db } from '../db/storage';
 import { DebtRecord, DebtSummary, DebtType, DebtStatus, DebtPayment, User } from '../types';
 import { generateUUID } from '../utils/crypto';
 
+const FROZEN_DEBTS_STORAGE_KEY = 'diocres_frozen_debts_v1';
+
+interface FrozenMeta {
+  frozenAt: string;
+  frozenBy?: string;
+}
+
+function loadFrozenMap(): Record<string, FrozenMeta> {
+  try {
+    const raw = localStorage.getItem(FROZEN_DEBTS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, FrozenMeta>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveFrozenMap(map: Record<string, FrozenMeta>): void {
+  try {
+    localStorage.setItem(FROZEN_DEBTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+}
+
 export class DebtService {
   /**
    * Helper to normalize a date string (YYYY-MM-DD) to compare with today
@@ -62,6 +86,57 @@ export class DebtService {
   }
 
   /**
+   * Freeze a debt: moves customer out of demanded list to Frozen Users page and disables messaging
+   */
+  public static freezeDebt(debtId: string, currentUser?: User): boolean {
+    const rawDebts = db.getDebts();
+    const existing = rawDebts.find(d => d.id === debtId);
+    if (!existing) return false;
+
+    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+      return false;
+    }
+
+    const now = new Date().toISOString();
+    const map = loadFrozenMap();
+    map[debtId] = { frozenAt: now, frozenBy: currentUser?.name || currentUser?.id };
+    saveFrozenMap(map);
+
+    db.updateDebt(debtId, {
+      isFrozen: true,
+      frozenAt: now,
+      frozenBy: currentUser?.name || currentUser?.id,
+      updatedAt: now,
+    });
+    return true;
+  }
+
+  /**
+   * Unfreeze a debt: returns customer to the demanded list and re-enables messaging
+   */
+  public static unfreezeDebt(debtId: string, currentUser?: User): boolean {
+    const rawDebts = db.getDebts();
+    const existing = rawDebts.find(d => d.id === debtId);
+    if (!existing) return false;
+
+    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+      return false;
+    }
+
+    const map = loadFrozenMap();
+    delete map[debtId];
+    saveFrozenMap(map);
+
+    db.updateDebt(debtId, {
+      isFrozen: false,
+      frozenAt: undefined,
+      frozenBy: undefined,
+      updatedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  /**
    * Get all debts with user filtering
    * Admin sees all, Seller sees only their own
    */
@@ -74,26 +149,32 @@ export class DebtService {
     }
     
     const todayStr = this.getTodayStr();
+    const frozenMap = loadFrozenMap();
 
     return rawDebts.map(d => {
       const paidAmount = d.paidAmount || 0;
       const remainingAmount = d.remainingAmount !== undefined ? d.remainingAmount : Math.max(0, d.amount - paidAmount);
       const computedStatus = this.calculateStatus({ ...d, remainingAmount, paidAmount }, todayStr);
+      const frozenEntry = frozenMap[d.id];
+      const isFrozen = Boolean(d.isFrozen || frozenEntry);
 
       return {
         ...d,
         paidAmount,
         remainingAmount,
+        isFrozen,
+        frozenAt: d.frozenAt || frozenEntry?.frozenAt,
+        frozenBy: d.frozenBy || frozenEntry?.frozenBy,
         status: (d.status === 'CANCELLED' || d.status === 'ARCHIVED') ? d.status : computedStatus,
       };
     });
   }
 
   /**
-   * Get Debt Dashboard Summary Metrics with user filtering
+   * Get Debt Dashboard Summary Metrics with user filtering (excludes frozen debts from active demanded list)
    */
   public static getSummary(currentUser?: User): DebtSummary {
-    const debts = this.getAllDebts(currentUser);
+    const debts = this.getAllDebts(currentUser).filter(d => !d.isFrozen);
 
     const summary: DebtSummary = {
       weDemand: {

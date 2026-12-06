@@ -1,10 +1,11 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/common/Header';
 import { Sidebar } from './components/common/Sidebar';
 import { ReceiptModal } from './components/common/ReceiptModal';
 import { ToastContainer } from './components/common/ToastContainer';
 import { LoginView } from './components/auth/LoginView';
+import { loadAutoNotifySettings, runAutoNotifyCheck } from './services/debtAutoNotify';
 
 // Common / Shared Independent Modules
 import { DebtManagement } from './components/debt/DebtManagement';
@@ -33,7 +34,44 @@ import { AdminDataManagement } from './components/admin/AdminDataManagement';
 import { AdminSettings } from './components/admin/AdminSettings';
 
 const MainLayout: React.FC = () => {
-  const { currentUser, activeTab } = useApp();
+  const { currentUser, activeTab, dbState, addToast } = useApp();
+
+  // Background Auto-Notify runner for due-today & overdue non-frozen debts
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const triggerCheck = async () => {
+      const cfg = loadAutoNotifySettings();
+      if (cfg.frequency === 'OFF') return;
+      const summary = await runAutoNotifyCheck({
+        currentUser,
+        currencySymbol: dbState.settings?.currencySymbol || 'TSh',
+        settingsOverride: cfg,
+      });
+      if (summary.sent > 0) {
+        addToast({
+          type: 'success',
+          title: `Auto-Notify: ${summary.sent} SMS reminder${summary.sent === 1 ? '' : 's'} sent`,
+          description:
+            summary.failed > 0
+              ? `${summary.sent} delivered, ${summary.failed} failed.`
+              : 'Automatically sent to due-today / overdue customers.',
+        });
+      }
+    };
+
+    const initialTimer = setTimeout(() => {
+      void triggerCheck();
+    }, 3500);
+    const intervalId = setInterval(() => {
+      void triggerCheck();
+    }, 5 * 60 * 1000);
+
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(intervalId);
+    };
+  }, [currentUser, dbState.settings?.currencySymbol, addToast]);
 
   if (!currentUser) {
     return <LoginView />;
