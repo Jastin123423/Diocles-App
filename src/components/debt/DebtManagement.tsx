@@ -54,6 +54,10 @@ import {
 import { sendDebtReminder, normalizePhone } from '../../services/beemService';
 import {
   AUTO_NOTIFY_OPTIONS,
+  evaluateDebtSendWindow,
+  getDebtTodaySendInfo,
+  getDueOrOverdueNonFrozenDebts,
+  getEffectiveAutoNotifyFrequency,
   getEligibleAutoNotifyDebts,
   loadAutoNotifySettings,
   saveAutoNotifySettings,
@@ -95,11 +99,41 @@ export const DebtManagement: React.FC = () => {
   const [showFrozenPage, setShowFrozenPage] = useState(false);
   const [frozenSearch, setFrozenSearch] = useState('');
   const [isAutoNotifyModalOpen, setIsAutoNotifyModalOpen] = useState(false);
+  const [customerAutoNotifyDebtId, setCustomerAutoNotifyDebtId] = useState<string | null>(null);
   const [autoNotifySettings, setAutoNotifySettings] = useState<DebtAutoNotifySettings>(() =>
     loadAutoNotifySettings()
   );
   const [isRunningAutoNotify, setIsRunningAutoNotify] = useState(false);
   const [freezeRefreshTick, setFreezeRefreshTick] = useState(0);
+
+  // Sync UI state when cloud-pulled settings arrive after refresh
+  useEffect(() => {
+    const cloudFreq = settings?.debtAutoNotifyFrequency;
+    const cloudSender = settings?.debtAutoNotifySender;
+    if (!cloudFreq && !cloudSender) return;
+    setAutoNotifySettings(prev => {
+      const nextFreq = cloudFreq || prev.frequency;
+      const nextSender = cloudSender || prev.defaultSender;
+      const nextLastRun = settings?.debtAutoNotifyLastRunAt || prev.lastRunAt;
+      if (
+        prev.frequency === nextFreq &&
+        prev.defaultSender === nextSender &&
+        prev.lastRunAt === nextLastRun
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        frequency: nextFreq,
+        defaultSender: nextSender,
+        lastRunAt: nextLastRun,
+      };
+    });
+  }, [
+    settings?.debtAutoNotifyFrequency,
+    settings?.debtAutoNotifySender,
+    settings?.debtAutoNotifyLastRunAt,
+  ]);
 
   // Form State (Create / Edit)
   const [formType, setFormType] = useState<DebtType>('WE_DEMAND');
@@ -161,8 +195,33 @@ export const DebtManagement: React.FC = () => {
   );
 
   const eligibleAutoNotifyDebts = useMemo(
-    () => getEligibleAutoNotifyDebts(allDebts),
+    () => getEligibleAutoNotifyDebts(allDebts, autoNotifySettings),
+    [allDebts, autoNotifySettings]
+  );
+
+  const dueOrOverdueNonFrozenCount = useMemo(
+    () => getDueOrOverdueNonFrozenDebts(allDebts).length,
     [allDebts]
+  );
+
+  const customAutoNotifyCount = useMemo(
+    () =>
+      debts.filter(
+        d =>
+          d.type === 'WE_DEMAND' &&
+          d.status !== 'PAID' &&
+          d.autoNotifyFrequency !== undefined &&
+          d.autoNotifyFrequency !== 'OFF'
+      ).length,
+    [debts]
+  );
+
+  const customerAutoNotifyDebt = useMemo(
+    () =>
+      customerAutoNotifyDebtId
+        ? allDebts.find(d => d.id === customerAutoNotifyDebtId) || null
+        : null,
+    [allDebts, customerAutoNotifyDebtId]
   );
 
   const summary = useMemo(
@@ -507,16 +566,18 @@ export const DebtManagement: React.FC = () => {
 
   const triggerAutoNotifyRun = async (
     config: DebtAutoNotifySettings,
-    ignoreCooldown = false
+    onlyDebtId?: string
   ) => {
-    if (!currentUser || config.frequency === 'OFF') return;
+    if (!currentUser) return;
+    if (!onlyDebtId && config.frequency === 'OFF' && customAutoNotifyCount === 0) return;
+
     setIsRunningAutoNotify(true);
     try {
       const result = await runAutoNotifyCheck({
         currentUser,
         currencySymbol: settings.currencySymbol,
         settingsOverride: config,
-        ignoreCooldown,
+        onlyDebtId,
       });
       setAutoNotifySettings(loadAutoNotifySettings());
       setFreezeRefreshTick(t => t + 1);
@@ -529,8 +590,10 @@ export const DebtManagement: React.FC = () => {
       if (result.eligibleCount === 0) {
         addToast({
           type: 'info',
-          title: 'Auto-Notify imewashwa',
-          description: 'Hakuna mteja anayetakiwa kulipa leo au aliyechelewa (wateja waliositishwa hawatumwi ujumbe).',
+          title: 'Auto-Notify imehifadhiwa',
+          description: onlyDebtId
+            ? 'Mteja huyu bado hajafika tarehe ya kulipa leo au kuchelewa (ujumbe utatumwa siku ikifika).'
+            : 'Hakuna mteja anayetakiwa kulipa leo au aliyechelewa (wateja waliositishwa hawatumwi ujumbe).',
         });
       } else if (result.sent > 0) {
         addToast({
@@ -539,19 +602,23 @@ export const DebtManagement: React.FC = () => {
           description:
             result.failed > 0
               ? `${result.sent} wamepokea, ${result.failed} wameshindikana.`
+              : result.waitingForWindow > 0
+              ? `Ujumbe ${result.sent} umetumwa; wateja ${result.waitingForWindow} wanasubiri muda wao (asubuhi au baada ya masaa 9–10).`
               : `Wateja ${result.sent} wanaotakiwa kulipa leo/waliochelewa wametumiwa kikumbusho.`,
         });
       } else if (result.failed > 0) {
         addToast({
           type: 'error',
           title: 'Auto-Notify: Ujumbe umeshindikana',
-          description: `Ujumbe ${result.failed} umeshindwa kutumwa. Hakikisha mipangilio ya Beem SMS.`,
+          description: `Ujumbe ${result.failed} umeshindwa kutumwa. Itajaribu tena baada ya masaa 2 ili kuzuia kurudia mara nyingi.`,
         });
-      } else if (result.alreadyNotified > 0) {
+      } else if (result.waitingForWindow > 0) {
         addToast({
           type: 'info',
-          title: 'Auto-Notify imesasishwa',
-          description: `Wateja ${result.alreadyNotified} tayari walishatumiwa kikumbusho ndani ya muda uliowekwa.`,
+          title: 'Auto-Notify imehifadhiwa (Muda unasubiriwa)',
+          description: onlyDebtId
+            ? 'Mteja huyu tayari ametumiwa ujumbe hivi karibuni au bado hajafika muda wa asubuhi / pengo la masaa 9–10.'
+            : `Wateja ${result.waitingForWindow} tayari wametumiwa ndani ya muda au wanasubiri dirisha la asubuhi / masaa 9–10.`,
         });
       }
     } finally {
@@ -569,14 +636,62 @@ export const DebtManagement: React.FC = () => {
     if (frequency === 'OFF') {
       addToast({
         type: 'info',
-        title: 'Auto-Notify imezimwa',
-        description: 'Vikumbusho vya SMS vitatumwa kwa mkono pekee.',
+        title: 'Auto-Notify ya jumla imezimwa',
+        description:
+          customAutoNotifyCount > 0
+            ? `Wateja ${customAutoNotifyCount} wenye ratiba maalum wataendelea kufuata ratiba zao.`
+            : 'Vikumbusho vya SMS vitatumwa kwa mkono pekee.',
       });
       return;
     }
 
-    // Immediately dispatch to customers due today or overdue (excluding frozen customers)
-    await triggerAutoNotifyRun(saved, false);
+    // Immediately check eligible due-today/overdue customers strictly respecting morning + 9–10h gap
+    await triggerAutoNotifyRun(saved);
+  };
+
+  const handleSelectCustomerAutoNotify = async (
+    debt: DebtRecord,
+    frequency: DebtAutoNotifyFrequency | null
+  ) => {
+    if (!currentUser || debt.isFrozen) return;
+    DebtService.setCustomerAutoNotify(debt.id, frequency, currentUser);
+    setFreezeRefreshTick(t => t + 1);
+
+    const effectiveFreq: DebtAutoNotifyFrequency =
+      frequency === null ? autoNotifySettings.frequency : frequency;
+    const optLabel =
+      AUTO_NOTIFY_OPTIONS.find(o => o.value === effectiveFreq)?.label || effectiveFreq;
+
+    if (frequency === null) {
+      addToast({
+        type: 'info',
+        title: `${debt.debtorName}: Inafuata mpangilio wa jumla`,
+        description: `Hali ya sasa: ${optLabel}.`,
+      });
+      if (effectiveFreq !== 'OFF' && (debt.status === 'DUE_TODAY' || debt.status === 'OVERDUE')) {
+        await triggerAutoNotifyRun(autoNotifySettings, debt.id);
+      }
+      return;
+    }
+
+    if (frequency === 'OFF') {
+      addToast({
+        type: 'info',
+        title: `Auto-Notify imezimwa kwa ${debt.debtorName}`,
+        description: 'Mteja huyu hatapokea vikumbusho vya kiotomatiki.',
+      });
+      return;
+    }
+
+    if (debt.status === 'DUE_TODAY' || debt.status === 'OVERDUE') {
+      await triggerAutoNotifyRun(autoNotifySettings, debt.id);
+    } else {
+      addToast({
+        type: 'success',
+        title: `Auto-Notify imewekwa: ${debt.debtorName}`,
+        description: `Ratiba: ${optLabel}. Ujumbe utaanza kutumwa siku ya kulipa ikifika au ikipita.`,
+      });
+    }
   };
 
   const handleChangeAutoNotifySender = (defaultSender: BeemSender) => {
@@ -685,6 +800,10 @@ export const DebtManagement: React.FC = () => {
     const isSending = sendingDebtId === debt.id;
     const hasPhone = !!debt.contact && !!normalizePhone(debt.contact);
     const canSend = debt.type === 'WE_DEMAND' && !isPaid && remainingAmount > 0 && hasPhone && !!sender;
+    const effectiveAutoFreq = getEffectiveAutoNotifyFrequency(debt, autoNotifySettings);
+    const hasCustomAutoNotify = debt.autoNotifyFrequency !== undefined;
+    const effectiveAutoOpt =
+      AUTO_NOTIFY_OPTIONS.find(o => o.value === effectiveAutoFreq) || AUTO_NOTIFY_OPTIONS[0];
 
     return (
       <tr key={debt.id} className={`hover:bg-slate-850/60 transition ${isOverdue && !isPaid ? 'bg-rose-950/10' : ''}`}>
@@ -722,6 +841,25 @@ export const DebtManagement: React.FC = () => {
             <div className="flex items-center gap-1 text-[10px] text-slate-500 font-normal mt-0.5">
               <Send className="w-2.5 h-2.5 text-blue-400" />
               <span>Mwisho: {formatDateTime(lastReminder)}</span>
+            </div>
+          )}
+          {debt.type === 'WE_DEMAND' && !isPaid && hasCustomAutoNotify && (
+            <div
+              className={`flex items-center gap-1 text-[10px] font-normal mt-0.5 ${
+                debt.autoNotifyFrequency === 'OFF' ? 'text-amber-400/90' : 'text-blue-400'
+              }`}
+            >
+              {debt.autoNotifyFrequency === 'OFF' ? (
+                <BellOff className="w-2.5 h-2.5" />
+              ) : (
+                <BellRing className="w-2.5 h-2.5" />
+              )}
+              <span>
+                Auto-Notify:{' '}
+                {debt.autoNotifyFrequency === 'OFF'
+                  ? 'Off (Custom)'
+                  : effectiveAutoOpt.shortLabel}
+              </span>
             </div>
           )}
         </td>
@@ -868,11 +1006,40 @@ export const DebtManagement: React.FC = () => {
             {/* ✅ Freeze icon near Trash icon — moves customer to Frozen Users page & turns SMS off */}
             {!isPaid && !debt.isFrozen && (
               <button
+                type="button"
                 onClick={() => handleFreezeDebt(debt)}
                 className="p-1.5 rounded hover:bg-cyan-900/40 text-cyan-400 hover:text-cyan-300 transition"
                 title="Freeze / Hamishia kwenye Wateja Waliositishwa (SMS Zitazimwa)"
               >
                 <Snowflake className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* ✅ Per-Customer Auto-Notify icon right next to Freeze */}
+            {debt.type === 'WE_DEMAND' && !isPaid && !debt.isFrozen && (
+              <button
+                type="button"
+                onClick={() => setCustomerAutoNotifyDebtId(debt.id)}
+                className={`p-1.5 rounded transition ${
+                  hasCustomAutoNotify && effectiveAutoFreq !== 'OFF'
+                    ? 'bg-blue-500/15 text-blue-400 hover:bg-blue-500/25'
+                    : hasCustomAutoNotify && effectiveAutoFreq === 'OFF'
+                    ? 'bg-amber-500/10 text-amber-400 hover:bg-amber-500/20'
+                    : effectiveAutoFreq !== 'OFF'
+                    ? 'text-blue-400/80 hover:bg-slate-800 hover:text-blue-300'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-blue-300'
+                }`}
+                title={
+                  hasCustomAutoNotify
+                    ? `Auto-Notify ya Mteja: ${effectiveAutoOpt.label}`
+                    : `Auto-Notify (Global: ${effectiveAutoOpt.shortLabel}) — Bofya kuweka ratiba ya mteja huyu`
+                }
+              >
+                {effectiveAutoFreq !== 'OFF' ? (
+                  <BellRing className="w-3.5 h-3.5" />
+                ) : (
+                  <BellOff className="w-3.5 h-3.5" />
+                )}
               </button>
             )}
 
@@ -961,25 +1128,31 @@ export const DebtManagement: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {/* ✅ Auto-Notify Icon Button */}
+          {/* ✅ Auto-Notify Icon Button (fixed min-width to prevent layout shift/shaking) */}
           <button
             type="button"
             onClick={() => setIsAutoNotifyModalOpen(true)}
-            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 shadow-sm whitespace-nowrap transition ${
-              isAutoNotifyOn
+            className={`min-w-[168px] justify-center px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 shadow-sm whitespace-nowrap transition-colors ${
+              isAutoNotifyOn || customAutoNotifyCount > 0
                 ? 'bg-blue-600/20 hover:bg-blue-600/30 border-blue-500/50 text-blue-200'
                 : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
             }`}
             title="Mipangilio ya Auto-Notify SMS"
           >
             {isRunningAutoNotify ? (
-              <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
-            ) : isAutoNotifyOn ? (
-              <BellRing className="w-4 h-4 text-blue-400" />
+              <Loader2 className="w-4 h-4 animate-spin text-blue-400 shrink-0" />
+            ) : isAutoNotifyOn || customAutoNotifyCount > 0 ? (
+              <BellRing className="w-4 h-4 text-blue-400 shrink-0" />
             ) : (
-              <BellOff className="w-4 h-4 text-slate-400" />
+              <BellOff className="w-4 h-4 text-slate-400 shrink-0" />
             )}
-            <span>Auto-Notify: {activeAutoNotifyOption.shortLabel}</span>
+            <span className="tabular-nums">
+              {isAutoNotifyOn
+                ? `Auto-Notify: ${activeAutoNotifyOption.shortLabel}`
+                : customAutoNotifyCount > 0
+                ? `Auto-Notify: ${customAutoNotifyCount} Custom`
+                : 'Auto-Notify: Off'}
+            </span>
           </button>
 
           {/* ✅ Frozen Users Page Toggle Button */}
@@ -1523,9 +1696,9 @@ export const DebtManagement: React.FC = () => {
       </div>
       )}
 
-      {/* AUTO-NOTIFY SETTINGS MODAL */}
+      {/* GLOBAL AUTO-NOTIFY SETTINGS MODAL */}
       {isAutoNotifyModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-lg overflow-hidden">
             <div className="p-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -1535,7 +1708,7 @@ export const DebtManagement: React.FC = () => {
                     Auto-Notify SMS Settings
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Automatically send SMS reminders to due-today and overdue customers
+                    Global schedule for due-today and overdue customers (strict anti-spam limits)
                   </p>
                 </div>
               </div>
@@ -1548,11 +1721,20 @@ export const DebtManagement: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-5 space-y-5 text-xs">
+            <div className="p-5 space-y-4 text-xs max-h-[85vh] overflow-y-auto">
+              {/* Strict Anti-Spam Schedule Rule Notice */}
+              <div className="p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 text-[11px] text-blue-200 flex items-start gap-2">
+                <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
+                <span>
+                  Twice per day sends the 1st SMS in the morning (from 7:00 AM) and the 2nd SMS only after a{' '}
+                  <strong className="text-white">9–10 hour gap</strong> (max 2 SMS/day). Customers never receive extra messages, and Frozen customers stay strictly OFF.
+                </span>
+              </div>
+
               {/* Frequency Options */}
               <div className="space-y-2">
                 <label className="block text-xs font-semibold text-slate-300">
-                  Automatic Reminder Frequency
+                  Global Automatic Reminder Frequency
                 </label>
                 <div className="space-y-2">
                   {AUTO_NOTIFY_OPTIONS.map(opt => {
@@ -1563,7 +1745,7 @@ export const DebtManagement: React.FC = () => {
                         type="button"
                         disabled={isRunningAutoNotify}
                         onClick={() => handleSelectAutoNotifyFrequency(opt.value)}
-                        className={`w-full text-left p-3 rounded-lg border flex items-start justify-between gap-3 transition disabled:opacity-60 ${
+                        className={`w-full text-left p-3 rounded-lg border flex items-start justify-between gap-3 transition-colors disabled:opacity-60 ${
                           selected
                             ? 'bg-blue-600/15 border-blue-500 text-white'
                             : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -1608,7 +1790,7 @@ export const DebtManagement: React.FC = () => {
                         key={senderName}
                         type="button"
                         onClick={() => handleChangeAutoNotifySender(senderName)}
-                        className={`py-2 px-2 rounded-lg border text-[11px] font-semibold transition ${
+                        className={`py-2 px-2 rounded-lg border text-[11px] font-semibold transition-colors ${
                           active
                             ? 'bg-blue-600/20 border-blue-500 text-blue-200'
                             : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
@@ -1624,9 +1806,21 @@ export const DebtManagement: React.FC = () => {
               {/* Live Eligible Summary */}
               <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Due Today / Overdue Eligible Customers:</span>
+                  <span className="text-slate-400">Due Today / Overdue Customers:</span>
+                  <span className="font-mono font-bold text-slate-200 tabular-nums">
+                    {dueOrOverdueNonFrozenCount}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Active Auto-Notify (Due/Overdue):</span>
                   <span className="font-mono font-bold text-emerald-400 tabular-nums">
                     {eligibleAutoNotifyDebts.length}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Custom Per-Customer Schedules:</span>
+                  <span className="font-mono font-bold text-blue-400 tabular-nums">
+                    {customAutoNotifyCount}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -1648,21 +1842,25 @@ export const DebtManagement: React.FC = () => {
               <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
                 <button
                   type="button"
-                  disabled={!isAutoNotifyOn || isRunningAutoNotify || eligibleAutoNotifyDebts.length === 0}
-                  onClick={() => triggerAutoNotifyRun(autoNotifySettings, true)}
-                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition disabled:opacity-40"
+                  disabled={
+                    (!isAutoNotifyOn && customAutoNotifyCount === 0) ||
+                    isRunningAutoNotify ||
+                    eligibleAutoNotifyDebts.length === 0
+                  }
+                  onClick={() => triggerAutoNotifyRun(autoNotifySettings)}
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-40"
                 >
                   {isRunningAutoNotify ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Send className="w-3.5 h-3.5" />
                   )}
-                  <span>{isRunningAutoNotify ? 'Sending...' : 'Send Now to Eligible'}</span>
+                  <span>{isRunningAutoNotify ? 'Checking...' : 'Check & Send Due Now'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsAutoNotifyModalOpen(false)}
-                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition"
+                  className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition-colors"
                 >
                   Done
                 </button>
@@ -1671,6 +1869,226 @@ export const DebtManagement: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* PER-CUSTOMER AUTO-NOTIFY MODAL */}
+      {customerAutoNotifyDebt && (() => {
+        const effectiveFreq = getEffectiveAutoNotifyFrequency(
+          customerAutoNotifyDebt,
+          autoNotifySettings
+        );
+        const todayInfo = getDebtTodaySendInfo(customerAutoNotifyDebt);
+        const windowEval = evaluateDebtSendWindow(customerAutoNotifyDebt, effectiveFreq);
+        const isFollowingGlobal = customerAutoNotifyDebt.autoNotifyFrequency === undefined;
+        const isCustomerDueOrOverdue =
+          customerAutoNotifyDebt.status === 'DUE_TODAY' ||
+          customerAutoNotifyDebt.status === 'OVERDUE';
+
+        const windowStatusText =
+          effectiveFreq === 'OFF'
+            ? 'Auto-Notify is OFF for this customer.'
+            : !isCustomerDueOrOverdue
+            ? 'Waiting until due date arrives or passes.'
+            : windowEval.canSend
+            ? 'Inside send window (ready to send on next check).'
+            : windowEval.reason === 'BEFORE_MORNING'
+            ? `Waiting for morning window (from 7:00 AM)${
+                windowEval.nextEligibleAt
+                  ? ` — Next: ${formatDateTime(windowEval.nextEligibleAt)}`
+                  : ''
+              }`
+            : windowEval.reason === 'GAP_NOT_ELAPSED'
+            ? `Waiting for required time gap (9–10h for twice/day)${
+                windowEval.nextEligibleAt
+                  ? ` — Next: ${formatDateTime(windowEval.nextEligibleAt)}`
+                  : ''
+              }`
+            : windowEval.reason === 'DAILY_LIMIT_REACHED'
+            ? `Today's limit reached (${todayInfo.sentToday} sent today)${
+                windowEval.nextEligibleAt
+                  ? ` — Next: ${formatDateTime(windowEval.nextEligibleAt)}`
+                  : ''
+              }`
+            : windowEval.reason === 'FAILED_COOLDOWN'
+            ? `Cooling down after failed send${
+                windowEval.nextEligibleAt
+                  ? ` — Retry after: ${formatDateTime(windowEval.nextEligibleAt)}`
+                  : ''
+              }`
+            : 'Scheduled.';
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-lg overflow-hidden">
+              <div className="p-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-2 min-w-0">
+                  <BellRing className="w-4 h-4 text-blue-400 shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-sm text-white truncate">
+                      Customer Auto-Notify: {customerAutoNotifyDebt.debtorName}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 truncate">
+                      {customerAutoNotifyDebt.contact || 'No phone number'} ·{' '}
+                      {customerAutoNotifyDebt.status === 'OVERDUE'
+                        ? 'Overdue'
+                        : customerAutoNotifyDebt.status === 'DUE_TODAY'
+                        ? 'Due Today'
+                        : 'Pending / Active'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCustomerAutoNotifyDebtId(null)}
+                  className="text-slate-400 hover:text-white p-1 rounded"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs max-h-[85vh] overflow-y-auto">
+                {/* Customer Current Status Box */}
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">SMS Sent Today:</span>
+                    <span className="font-mono font-bold text-white tabular-nums">
+                      {todayInfo.sentToday}
+                      {effectiveFreq === 'TWICE_PER_DAY'
+                        ? ' / 2 max'
+                        : effectiveFreq === 'ONCE_PER_DAY' || effectiveFreq === 'ONCE_PER_2_DAYS'
+                        ? ' / 1 max'
+                        : ''}
+                    </span>
+                  </div>
+                  {customerAutoNotifyDebt.lastReminderSentAt && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">Last SMS Sent:</span>
+                      <span className="font-mono text-slate-300 tabular-nums">
+                        {formatDateTime(customerAutoNotifyDebt.lastReminderSentAt)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="pt-1 border-t border-slate-800/80 text-[11px] text-blue-300">
+                    {windowStatusText}
+                  </div>
+                </div>
+
+                {/* Follow Global Option */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Choose Auto-Notify Schedule for This Customer
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={isRunningAutoNotify}
+                    onClick={() => handleSelectCustomerAutoNotify(customerAutoNotifyDebt, null)}
+                    className={`w-full text-left p-3 rounded-lg border flex items-start justify-between gap-3 transition-colors disabled:opacity-60 ${
+                      isFollowingGlobal
+                        ? 'bg-emerald-600/15 border-emerald-500 text-white'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-semibold text-xs text-white flex items-center gap-2">
+                        <span>Follow Global Setting ({activeAutoNotifyOption.shortLabel})</span>
+                        {isFollowingGlobal && (
+                          <span className="text-[10px] font-semibold text-emerald-300">
+                            · Active
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Uses the global Auto-Notify setting configured in the top bar.
+                      </div>
+                    </div>
+                    <div
+                      className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 mt-0.5 ${
+                        isFollowingGlobal
+                          ? 'border-emerald-400 bg-emerald-500 text-white'
+                          : 'border-slate-600'
+                      }`}
+                    >
+                      {isFollowingGlobal && <Check className="w-2.5 h-2.5" />}
+                    </div>
+                  </button>
+
+                  {AUTO_NOTIFY_OPTIONS.map(opt => {
+                    const selected =
+                      !isFollowingGlobal &&
+                      customerAutoNotifyDebt.autoNotifyFrequency === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={isRunningAutoNotify}
+                        onClick={() =>
+                          handleSelectCustomerAutoNotify(customerAutoNotifyDebt, opt.value)
+                        }
+                        className={`w-full text-left p-3 rounded-lg border flex items-start justify-between gap-3 transition-colors disabled:opacity-60 ${
+                          selected
+                            ? 'bg-blue-600/15 border-blue-500 text-white'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-semibold text-xs text-white flex items-center gap-2">
+                            <span>{opt.label}</span>
+                            {selected && (
+                              <span className="text-[10px] font-semibold text-blue-300">
+                                · Custom Active
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            {opt.description}
+                          </div>
+                        </div>
+                        <div
+                          className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 mt-0.5 ${
+                            selected ? 'border-blue-400 bg-blue-500 text-white' : 'border-slate-600'
+                          }`}
+                        >
+                          {selected && <Check className="w-2.5 h-2.5" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    disabled={
+                      effectiveFreq === 'OFF' ||
+                      !isCustomerDueOrOverdue ||
+                      !windowEval.canSend ||
+                      isRunningAutoNotify
+                    }
+                    onClick={() =>
+                      triggerAutoNotifyRun(autoNotifySettings, customerAutoNotifyDebt.id)
+                    }
+                    className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-40"
+                  >
+                    {isRunningAutoNotify ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isRunningAutoNotify ? 'Sending...' : 'Send Now (If In Window)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCustomerAutoNotifyDebtId(null)}
+                    className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition-colors"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* CREATE / EDIT DEBT MODAL */}
       {isCreateModalOpen && (

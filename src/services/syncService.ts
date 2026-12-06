@@ -527,8 +527,37 @@ export class SyncService {
         const idxMap = new Map<string, number>();
         mergedDebts.forEach((d, i) => idxMap.set(d.id, i));
 
+        // Load local fallback caches so D1 stays authoritative when new columns exist
+        let frozenCache: Record<string, { frozenAt: string; frozenBy?: string }> = {};
+        let customerAutoCache: Record<string, any> = {};
+        let frozenCacheTouched = false;
+        let customerAutoCacheTouched = false;
+        try {
+          const rawF = localStorage.getItem('diocres_frozen_debts_v1');
+          if (rawF) frozenCache = JSON.parse(rawF);
+          const rawA = localStorage.getItem('diocres_debt_customer_auto_notify_v1');
+          if (rawA) customerAutoCache = JSON.parse(rawA);
+        } catch {
+          /* ignore */
+        }
+
+        const pendingDebtIds = new Set(
+          db
+            .getSyncQueue()
+            .filter(q => q.status === 'PENDING' && q.entityType === 'DEBT' && q.entityId)
+            .map(q => q.entityId)
+        );
+
         cloudData.debts.forEach((cloudDebt: any) => {
-          const debtData = {
+          if (pendingDebtIds.has(cloudDebt.id)) {
+            return;
+          }
+          const hasFrozenCol = Object.prototype.hasOwnProperty.call(cloudDebt, 'is_frozen');
+          const hasAutoCol = Object.prototype.hasOwnProperty.call(cloudDebt, 'auto_notify_frequency');
+          const hasSenderCol = Object.prototype.hasOwnProperty.call(cloudDebt, 'preferred_sender');
+          const hasLastReminderCol = Object.prototype.hasOwnProperty.call(cloudDebt, 'last_reminder_sent_at');
+
+          const debtData: any = {
             id: cloudDebt.id,
             type: cloudDebt.type,
             debtorName: cloudDebt.debtor_name,
@@ -552,14 +581,66 @@ export class SyncService {
             updatedAt: cloudDebt.updated_at,
           };
 
+          if (hasFrozenCol) {
+            const frozenBool = Boolean(cloudDebt.is_frozen);
+            debtData.isFrozen = frozenBool;
+            debtData.frozenAt = cloudDebt.frozen_at || undefined;
+            debtData.frozenBy = cloudDebt.frozen_by || undefined;
+            frozenCacheTouched = true;
+            if (frozenBool) {
+              frozenCache[cloudDebt.id] = {
+                frozenAt: cloudDebt.frozen_at || cloudDebt.updated_at || new Date().toISOString(),
+                frozenBy: cloudDebt.frozen_by || undefined,
+              };
+            } else {
+              delete frozenCache[cloudDebt.id];
+            }
+          }
+
+          if (hasAutoCol) {
+            debtData.autoNotifyFrequency = cloudDebt.auto_notify_frequency || undefined;
+            customerAutoCacheTouched = true;
+            if (cloudDebt.auto_notify_frequency) {
+              customerAutoCache[cloudDebt.id] = cloudDebt.auto_notify_frequency;
+            } else {
+              delete customerAutoCache[cloudDebt.id];
+            }
+          }
+
+          if (hasSenderCol && cloudDebt.preferred_sender) {
+            debtData.preferredSender = cloudDebt.preferred_sender;
+          }
+
+          if (hasLastReminderCol && cloudDebt.last_reminder_sent_at) {
+            debtData.lastReminderSentAt = cloudDebt.last_reminder_sent_at;
+          }
+
           const index = idxMap.get(cloudDebt.id);
           if (index === undefined) {
             idxMap.set(cloudDebt.id, mergedDebts.length);
             mergedDebts.push(debtData);
           } else {
-            mergedDebts[index] = { ...mergedDebts[index], ...debtData };
+            mergedDebts[index] = {
+              ...mergedDebts[index],
+              ...debtData,
+              payments: mergedDebts[index].payments?.length ? mergedDebts[index].payments : debtData.payments,
+            };
           }
         });
+
+        try {
+          if (frozenCacheTouched) {
+            localStorage.setItem('diocres_frozen_debts_v1', JSON.stringify(frozenCache));
+          }
+          if (customerAutoCacheTouched) {
+            localStorage.setItem(
+              'diocres_debt_customer_auto_notify_v1',
+              JSON.stringify(customerAutoCache)
+            );
+          }
+        } catch {
+          /* ignore */
+        }
 
         db.saveDebts(mergedDebts);
       }
@@ -671,7 +752,10 @@ export class SyncService {
       }
 
       // Apply settings
-      if (cloudData.settings) {
+      const hasPendingSettings = db
+        .getSyncQueue()
+        .some(q => q.status === 'PENDING' && q.entityType === 'SETTINGS');
+      if (cloudData.settings && !hasPendingSettings) {
         const localSettings = db.getSettings();
         const mergedSettings = { ...localSettings };
 
@@ -686,6 +770,39 @@ export class SyncService {
         if (cloudData.settings.enable_tax !== undefined) mergedSettings.enableTax = !!cloudData.settings.enable_tax;
         if (cloudData.settings.receipt_header_note) mergedSettings.receiptHeaderNote = cloudData.settings.receipt_header_note;
         if (cloudData.settings.receipt_footer_note) mergedSettings.receiptFooterNote = cloudData.settings.receipt_footer_note;
+        if (cloudData.settings.debt_auto_notify_frequency) {
+          mergedSettings.debtAutoNotifyFrequency = cloudData.settings.debt_auto_notify_frequency;
+        }
+        if (cloudData.settings.debt_auto_notify_sender) {
+          mergedSettings.debtAutoNotifySender = cloudData.settings.debt_auto_notify_sender;
+        }
+        if (cloudData.settings.debt_auto_notify_last_run_at) {
+          mergedSettings.debtAutoNotifyLastRunAt = cloudData.settings.debt_auto_notify_last_run_at;
+        }
+
+        if (
+          cloudData.settings.debt_auto_notify_frequency ||
+          cloudData.settings.debt_auto_notify_sender
+        ) {
+          try {
+            const raw = localStorage.getItem('diocres_debt_auto_notify_settings_v1');
+            const prev = raw ? JSON.parse(raw) : {};
+            localStorage.setItem(
+              'diocres_debt_auto_notify_settings_v1',
+              JSON.stringify({
+                ...prev,
+                frequency:
+                  cloudData.settings.debt_auto_notify_frequency || prev.frequency || 'OFF',
+                defaultSender:
+                  cloudData.settings.debt_auto_notify_sender || prev.defaultSender || 'DIOCRES LTD',
+                lastRunAt:
+                  cloudData.settings.debt_auto_notify_last_run_at || prev.lastRunAt,
+              })
+            );
+          } catch {
+            /* ignore */
+          }
+        }
 
         db.saveSettings(mergedSettings);
       }

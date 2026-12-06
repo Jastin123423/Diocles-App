@@ -1,8 +1,10 @@
 import { db } from '../db/storage';
 import { DebtRecord, DebtSummary, DebtType, DebtStatus, DebtPayment, User } from '../types';
 import { generateUUID } from '../utils/crypto';
+import { SyncService } from './syncService';
 
 const FROZEN_DEBTS_STORAGE_KEY = 'diocres_frozen_debts_v1';
+const CUSTOMER_AUTO_NOTIFY_STORAGE_KEY = 'diocres_debt_customer_auto_notify_v1';
 
 interface FrozenMeta {
   frozenAt: string;
@@ -21,6 +23,23 @@ function loadFrozenMap(): Record<string, FrozenMeta> {
 function saveFrozenMap(map: Record<string, FrozenMeta>): void {
   try {
     localStorage.setItem(FROZEN_DEBTS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadCustomerAutoNotifyMap(): Record<string, DebtRecord['autoNotifyFrequency']> {
+  try {
+    const raw = localStorage.getItem(CUSTOMER_AUTO_NOTIFY_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, DebtRecord['autoNotifyFrequency']>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCustomerAutoNotifyMap(map: Record<string, DebtRecord['autoNotifyFrequency']>): void {
+  try {
+    localStorage.setItem(CUSTOMER_AUTO_NOTIFY_STORAGE_KEY, JSON.stringify(map));
   } catch {
     /* ignore */
   }
@@ -102,12 +121,25 @@ export class DebtService {
     map[debtId] = { frozenAt: now, frozenBy: currentUser?.name || currentUser?.id };
     saveFrozenMap(map);
 
-    db.updateDebt(debtId, {
+    const patch: Partial<DebtRecord> = {
       isFrozen: true,
       frozenAt: now,
       frozenBy: currentUser?.name || currentUser?.id,
       updatedAt: now,
+    };
+    db.updateDebt(debtId, patch);
+
+    const updated: DebtRecord = { ...existing, ...patch };
+    db.enqueueSync({
+      id: generateUUID(),
+      operation: 'UPDATE_DEBT',
+      entityType: 'DEBT',
+      entityId: debtId,
+      payload: updated,
+      status: 'PENDING',
+      createdAt: now,
     });
+    void SyncService.processSyncQueue(currentUser, true).catch(() => {});
     return true;
   }
 
@@ -123,16 +155,76 @@ export class DebtService {
       return false;
     }
 
+    const now = new Date().toISOString();
     const map = loadFrozenMap();
     delete map[debtId];
     saveFrozenMap(map);
 
-    db.updateDebt(debtId, {
+    const patch: Partial<DebtRecord> = {
       isFrozen: false,
       frozenAt: undefined,
       frozenBy: undefined,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
+    };
+    db.updateDebt(debtId, patch);
+
+    const updated: DebtRecord = { ...existing, ...patch };
+    db.enqueueSync({
+      id: generateUUID(),
+      operation: 'UPDATE_DEBT',
+      entityType: 'DEBT',
+      entityId: debtId,
+      payload: updated,
+      status: 'PENDING',
+      createdAt: now,
     });
+    void SyncService.processSyncQueue(currentUser, true).catch(() => {});
+    return true;
+  }
+
+  /**
+   * Set or clear per-customer Auto-Notify frequency override.
+   * Pass null/undefined to revert customer back to global Auto-Notify setting.
+   */
+  public static setCustomerAutoNotify(
+    debtId: string,
+    frequency: DebtRecord['autoNotifyFrequency'] | null,
+    currentUser?: User
+  ): boolean {
+    const rawDebts = db.getDebts();
+    const existing = rawDebts.find(d => d.id === debtId);
+    if (!existing) return false;
+
+    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+      return false;
+    }
+
+    const now = new Date().toISOString();
+    const map = loadCustomerAutoNotifyMap();
+    if (!frequency) {
+      delete map[debtId];
+    } else {
+      map[debtId] = frequency;
+    }
+    saveCustomerAutoNotifyMap(map);
+
+    const patch: Partial<DebtRecord> = {
+      autoNotifyFrequency: frequency || undefined,
+      updatedAt: now,
+    };
+    db.updateDebt(debtId, patch);
+
+    const updated: DebtRecord = { ...existing, ...patch };
+    db.enqueueSync({
+      id: generateUUID(),
+      operation: 'UPDATE_DEBT',
+      entityType: 'DEBT',
+      entityId: debtId,
+      payload: updated,
+      status: 'PENDING',
+      createdAt: now,
+    });
+    void SyncService.processSyncQueue(currentUser, true).catch(() => {});
     return true;
   }
 
@@ -150,6 +242,7 @@ export class DebtService {
     
     const todayStr = this.getTodayStr();
     const frozenMap = loadFrozenMap();
+    const customerAutoMap = loadCustomerAutoNotifyMap();
 
     return rawDebts.map(d => {
       const paidAmount = d.paidAmount || 0;
@@ -157,6 +250,10 @@ export class DebtService {
       const computedStatus = this.calculateStatus({ ...d, remainingAmount, paidAmount }, todayStr);
       const frozenEntry = frozenMap[d.id];
       const isFrozen = Boolean(d.isFrozen || frozenEntry);
+      const hasCustomerOverride = Object.prototype.hasOwnProperty.call(customerAutoMap, d.id);
+      const autoNotifyFrequency = hasCustomerOverride
+        ? customerAutoMap[d.id]
+        : d.autoNotifyFrequency;
 
       return {
         ...d,
@@ -165,6 +262,7 @@ export class DebtService {
         isFrozen,
         frozenAt: d.frozenAt || frozenEntry?.frozenAt,
         frozenBy: d.frozenBy || frozenEntry?.frozenBy,
+        autoNotifyFrequency,
         status: (d.status === 'CANCELLED' || d.status === 'ARCHIVED') ? d.status : computedStatus,
       };
     });

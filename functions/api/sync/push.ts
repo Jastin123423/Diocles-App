@@ -697,13 +697,43 @@ async function recordStockAdjustment(db: any, movement: any) {
   `).bind(movement.newQty, new Date().toISOString(), movement.productId).run();
 }
 
+let ensuredDebtSettingsSchema = false;
+
+async function ensureDebtAndSettingsColumns(db: any) {
+  if (ensuredDebtSettingsSchema) return;
+  const statements = [
+    `ALTER TABLE debts ADD COLUMN is_frozen INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE debts ADD COLUMN frozen_at TEXT`,
+    `ALTER TABLE debts ADD COLUMN frozen_by TEXT`,
+    `ALTER TABLE debts ADD COLUMN auto_notify_frequency TEXT`,
+    `ALTER TABLE debts ADD COLUMN preferred_sender TEXT`,
+    `ALTER TABLE debts ADD COLUMN last_reminder_sent_at TEXT`,
+    `ALTER TABLE settings ADD COLUMN debt_auto_notify_frequency TEXT DEFAULT 'OFF'`,
+    `ALTER TABLE settings ADD COLUMN debt_auto_notify_sender TEXT DEFAULT 'DIOCRES LTD'`,
+    `ALTER TABLE settings ADD COLUMN debt_auto_notify_last_run_at TEXT`,
+  ];
+  for (const sql of statements) {
+    try {
+      await db.prepare(sql).run();
+    } catch {
+      // Ignore if column already exists
+    }
+  }
+  ensuredDebtSettingsSchema = true;
+}
+
 async function updateSettings(db: any, settings: any) {
+  await ensureDebtAndSettingsColumns(db);
   await db.prepare(`
     UPDATE settings SET
       business_name = ?, tagline = ?, address = ?, phone = ?, email = ?,
       currency_symbol = ?, currency_code = ?, tax_rate_percent = ?, enable_tax = ?,
       receipt_header_note = ?, receipt_footer_note = ?, receipt_paper_width = ?,
-      low_stock_threshold_default = ?, updated_at = ?
+      low_stock_threshold_default = ?,
+      debt_auto_notify_frequency = COALESCE(?, debt_auto_notify_frequency),
+      debt_auto_notify_sender = COALESCE(?, debt_auto_notify_sender),
+      debt_auto_notify_last_run_at = COALESCE(?, debt_auto_notify_last_run_at),
+      updated_at = ?
     WHERE id = 'global'
   `).bind(
     settings.businessName || 'Diocres Hardware&Retail Solutions',
@@ -712,46 +742,73 @@ async function updateSettings(db: any, settings: any) {
     settings.currencyCode || 'TZS', settings.taxRatePercent || 0,
     settings.enableTax ? 1 : 0, settings.receiptHeaderNote || null,
     settings.receiptFooterNote || null, settings.receiptPaperWidth || '80mm',
-    settings.lowStockThresholdDefault || 5, new Date().toISOString()
+    settings.lowStockThresholdDefault || 5,
+    settings.debtAutoNotifyFrequency ?? null,
+    settings.debtAutoNotifySender ?? null,
+    settings.debtAutoNotifyLastRunAt ?? null,
+    new Date().toISOString()
   ).run();
 }
 
 async function createDebt(db: any, debt: any) {
+  await ensureDebtAndSettingsColumns(db);
   await db.prepare(`
     INSERT INTO debts (
       id, type, debtor_name, product_description, amount, paid_amount,
       remaining_amount, due_date, contact, notes, status,
+      paid_at, paid_by_user_id, paid_by_name, payment_notes,
+      is_frozen, frozen_at, frozen_by, auto_notify_frequency,
+      preferred_sender, last_reminder_sent_at,
       created_by_user_id, created_by_name, shop_id, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       type = excluded.type, debtor_name = excluded.debtor_name,
       product_description = excluded.product_description, amount = excluded.amount,
       paid_amount = excluded.paid_amount, remaining_amount = excluded.remaining_amount,
       due_date = excluded.due_date, contact = excluded.contact,
       notes = excluded.notes, status = excluded.status,
+      paid_at = excluded.paid_at, paid_by_user_id = excluded.paid_by_user_id,
+      paid_by_name = excluded.paid_by_name, payment_notes = excluded.payment_notes,
+      is_frozen = excluded.is_frozen, frozen_at = excluded.frozen_at,
+      frozen_by = excluded.frozen_by, auto_notify_frequency = excluded.auto_notify_frequency,
+      preferred_sender = excluded.preferred_sender,
+      last_reminder_sent_at = excluded.last_reminder_sent_at,
       updated_at = excluded.updated_at
   `).bind(
     debt.id, debt.type, debt.debtorName, debt.productDescription || null,
-    debt.amount || 0, debt.paidAmount || 0, debt.remainingAmount || debt.amount || 0,
+    debt.amount || 0, debt.paidAmount || 0, debt.remainingAmount ?? debt.amount ?? 0,
     debt.dueDate || null, debt.contact || null, debt.notes || null,
-    debt.status || 'PENDING', debt.createdByUserId, debt.createdByName,
+    debt.status || 'PENDING',
+    debt.paidAt || null, debt.paidByUserId || null, debt.paidByName || null, debt.paymentNotes || null,
+    debt.isFrozen ? 1 : 0, debt.frozenAt || null, debt.frozenBy || null,
+    debt.autoNotifyFrequency || null, debt.preferredSender || null, debt.lastReminderSentAt || null,
+    debt.createdByUserId, debt.createdByName,
     debt.shopId || null, debt.createdAt || new Date().toISOString(),
     debt.updatedAt || new Date().toISOString()
   ).run();
 }
 
 async function updateDebt(db: any, debt: any) {
+  await ensureDebtAndSettingsColumns(db);
   await db.prepare(`
     UPDATE debts SET
       type = ?, debtor_name = ?, product_description = ?, amount = ?,
       paid_amount = ?, remaining_amount = ?, due_date = ?, contact = ?,
-      notes = ?, status = ?, updated_at = ?
+      notes = ?, status = ?,
+      paid_at = ?, paid_by_user_id = ?, paid_by_name = ?, payment_notes = ?,
+      is_frozen = ?, frozen_at = ?, frozen_by = ?, auto_notify_frequency = ?,
+      preferred_sender = ?, last_reminder_sent_at = ?,
+      updated_at = ?
     WHERE id = ?
   `).bind(
     debt.type, debt.debtorName, debt.productDescription || null,
     debt.amount || 0, debt.paidAmount || 0, debt.remainingAmount || 0,
     debt.dueDate || null, debt.contact || null, debt.notes || null,
-    debt.status || 'PENDING', new Date().toISOString(), debt.id
+    debt.status || 'PENDING',
+    debt.paidAt || null, debt.paidByUserId || null, debt.paidByName || null, debt.paymentNotes || null,
+    debt.isFrozen ? 1 : 0, debt.frozenAt || null, debt.frozenBy || null,
+    debt.autoNotifyFrequency || null, debt.preferredSender || null, debt.lastReminderSentAt || null,
+    new Date().toISOString(), debt.id
   ).run();
 }

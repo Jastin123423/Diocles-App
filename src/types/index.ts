@@ -287,6 +287,9 @@ export interface BusinessSettings {
   lowStockThresholdDefault: number;
   logoUrl?: string;
   themePrimaryColor?: string;
+  debtAutoNotifyFrequency?: DebtAutoNotifyFrequency;
+  debtAutoNotifySender?: BeemSender;
+  debtAutoNotifyLastRunAt?: string;
 }
 
 export interface AuditLog {
@@ -426,6 +429,7 @@ export interface DebtRecord {
   isFrozen?: boolean;
   frozenAt?: string;
   frozenBy?: string;
+  autoNotifyFrequency?: DebtAutoNotifyFrequency;
   createdAt: string;
   updatedAt: string;
 }

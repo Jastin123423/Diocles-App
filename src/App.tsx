@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/common/Header';
 import { Sidebar } from './components/common/Sidebar';
@@ -36,20 +36,31 @@ import { AdminSettings } from './components/admin/AdminSettings';
 const MainLayout: React.FC = () => {
   const { currentUser, activeTab, dbState, addToast } = useApp();
 
-  // Background Auto-Notify runner for due-today & overdue non-frozen debts
+  // Keep latest values in refs so Auto-Notify effect never re-triggers on unrelated renders
+  const currentUserRef = useRef(currentUser);
+  currentUserRef.current = currentUser;
+  const currencyRef = useRef(dbState.settings?.currencySymbol || 'TSh');
+  currencyRef.current = dbState.settings?.currencySymbol || 'TSh';
+  const addToastRef = useRef(addToast);
+  addToastRef.current = addToast;
+
+  const userId = currentUser?.id;
+
+  // Stable background Auto-Notify runner (checks both global and per-customer schedules)
   useEffect(() => {
-    if (!currentUser) return;
+    if (!userId) return;
 
     const triggerCheck = async () => {
+      const user = currentUserRef.current;
+      if (!user) return;
       const cfg = loadAutoNotifySettings();
-      if (cfg.frequency === 'OFF') return;
       const summary = await runAutoNotifyCheck({
-        currentUser,
-        currencySymbol: dbState.settings?.currencySymbol || 'TSh',
+        currentUser: user,
+        currencySymbol: currencyRef.current,
         settingsOverride: cfg,
       });
       if (summary.sent > 0) {
-        addToast({
+        addToastRef.current({
           type: 'success',
           title: `Auto-Notify: ${summary.sent} SMS reminder${summary.sent === 1 ? '' : 's'} sent`,
           description:
@@ -62,16 +73,16 @@ const MainLayout: React.FC = () => {
 
     const initialTimer = setTimeout(() => {
       void triggerCheck();
-    }, 3500);
+    }, 5000);
     const intervalId = setInterval(() => {
       void triggerCheck();
-    }, 5 * 60 * 1000);
+    }, 15 * 60 * 1000);
 
     return () => {
       clearTimeout(initialTimer);
       clearInterval(intervalId);
     };
-  }, [currentUser, dbState.settings?.currencySymbol, addToast]);
+  }, [userId]);
 
   if (!currentUser) {
     return <LoginView />;
