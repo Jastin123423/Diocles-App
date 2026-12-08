@@ -1,6 +1,6 @@
 // functions/api/send-bulk-sms.ts
 // POST /api/send-bulk-sms
-// Body: { projectId, sender, body, onlyContactIds?: string[], onlyPhones?: string[] }
+// Body: { projectId, sender, body, onlyContactIds?: string[], onlyPhones?: string[], byUserName?: string }
 
 import {
   D1Database,
@@ -10,7 +10,10 @@ import {
   normalizePhone,
   isValidPhone,
   requireAuth,
+  genId,
+  nowIso,
 } from './_helpers';
+import { loadSmsQuotaSnapshot } from './sms-quota';
 
 type Env = {
   DB: D1Database;
@@ -30,6 +33,13 @@ export const onRequestOptions: PagesHandler = async ({ request }) => optionsResp
 const toBase64 = (v: string) => btoa(v);
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+const calculateSmsParts = (message: string): number => {
+  const len = String(message || '').length;
+  if (len === 0) return 0;
+  if (len <= 160) return 1;
+  return Math.ceil(len / 153);
+};
 
 async function sendOne(params: {
   apiKey: string;
@@ -110,6 +120,10 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     const projectId = String(body.projectId || '').trim();
     const sender = String(body.sender || '').trim();
     const template = String(body.body || '').replace(/\r\n/g, '\n').replace(/\s+$/, '');
+    const byUserName =
+      typeof body.byUserName === 'string' && body.byUserName.trim()
+        ? body.byUserName.trim().slice(0, 80)
+        : null;
 
     if (!projectId) return json({ success: false, error: 'Missing projectId' }, 400, request);
     if (!VALID_SENDERS.includes(sender)) {
@@ -180,17 +194,58 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       }
     }
 
+    // Pre-calculate exact multi-part SMS units required across all valid contacts
+    let estimatedTotalUnits = 0;
+    for (const c of contacts) {
+      if (!isValidPhone(c.phone)) continue;
+      const firstName = String(c.name || '').trim().split(' ')[0] || '';
+      const personalized = template.replace(/\{name\}/gi, firstName);
+      estimatedTotalUnits += calculateSmsParts(personalized);
+    }
+
+    // Server-side D1 SMS balance enforcement before sending
+    const currentQuota = await loadSmsQuotaSnapshot(env.DB);
+    if (currentQuota.remaining <= 0) {
+      return json(
+        {
+          success: false,
+          quotaBlocked: true,
+          quota: currentQuota,
+          error:
+            'Remaining SMS messages reached 0. All system messaging is paused until you click Add Messages.',
+        },
+        402,
+        request
+      );
+    }
+    if (estimatedTotalUnits > 0 && currentQuota.remaining < estimatedTotalUnits) {
+      const shortfall = estimatedTotalUnits - currentQuota.remaining;
+      return json(
+        {
+          success: false,
+          quotaBlocked: true,
+          quota: currentQuota,
+          error: `Not enough SMS credits: this broadcast requires ${estimatedTotalUnits} SMS units, but only ${currentQuota.remaining} remain. Add at least ${shortfall} more messages.`,
+        },
+        402,
+        request
+      );
+    }
+
     const results: Array<{
       contactId: string;
       name: string;
       phone: string;
       success: boolean;
       ok: boolean;
+      smsParts: number;
       error?: string;
     }> = [];
 
     let sentCount = 0;
     let failedCount = 0;
+    let deliveredSmsUnits = 0;
+    let maxPartsDelivered = 0;
 
     for (let i = 0; i < contacts.length; i++) {
       const c = contacts[i];
@@ -203,6 +258,7 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
           phone: c.phone,
           success: false,
           ok: false,
+          smsParts: 0,
           error: 'Invalid phone number',
         });
         failedCount++;
@@ -211,6 +267,22 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
 
       const firstName = String(c.name || '').trim().split(' ')[0] || '';
       const personalized = template.replace(/\{name\}/gi, firstName);
+      const parts = calculateSmsParts(personalized);
+
+      // Guard mid-batch so balance never goes below 0
+      if (deliveredSmsUnits + parts > currentQuota.remaining) {
+        results.push({
+          contactId: c.id,
+          name: c.name,
+          phone,
+          success: false,
+          ok: false,
+          smsParts: 0,
+          error: 'SMS balance reached 0',
+        });
+        failedCount++;
+        continue;
+      }
 
       const r = await sendOne({
         apiKey,
@@ -226,14 +298,57 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
         phone,
         success: r.ok,
         ok: r.ok,
+        smsParts: r.ok ? parts : 0,
         error: r.error,
       });
 
-      if (r.ok) sentCount++;
-      else failedCount++;
+      if (r.ok) {
+        sentCount++;
+        deliveredSmsUnits += parts;
+        if (parts > maxPartsDelivered) maxPartsDelivered = parts;
+      } else {
+        failedCount++;
+      }
 
       if (i < contacts.length - 1) await delay(300);
     }
+
+    // Server-side D1 atomic deduction (ONLY delivered SMS parts; failed sends deduct 0)
+    const ts = nowIso();
+    await env.DB
+      .prepare(
+        `UPDATE sms_quota
+         SET total_used = total_used + ?,
+             failed_not_counted = failed_not_counted + ?,
+             updated_at = ?
+         WHERE id = 'global'`
+      )
+      .bind(deliveredSmsUnits, failedCount, ts)
+      .run();
+
+    if (deliveredSmsUnits > 0 || failedCount > 0) {
+      await env.DB
+        .prepare(
+          `INSERT INTO sms_quota_logs (
+            id, entry_type, source, units, recipients_sent, recipients_failed,
+            parts_per_message, label, note, user_id, user_name, created_at
+          ) VALUES (?, 'USAGE', 'BULK_PROJECT', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+        )
+        .bind(
+          genId('usage'),
+          deliveredSmsUnits,
+          sentCount,
+          failedCount,
+          maxPartsDelivered || calculateSmsParts(template),
+          String(project.name || 'Project Broadcast').slice(0, 120),
+          auth.userId || null,
+          byUserName,
+          ts
+        )
+        .run();
+    }
+
+    const updatedQuota = await loadSmsQuotaSnapshot(env.DB);
 
     const status =
       failedCount === 0 ? 'SENT' : sentCount === 0 ? 'FAILED' : 'PARTIAL';
@@ -245,9 +360,11 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
           total: contacts.length,
           sent: sentCount,
           failed: failedCount,
+          deliveredSmsUnits,
         },
         status,
         results,
+        quota: updatedQuota,
         message: `Sent ${sentCount}/${contacts.length} via "${sender}" — ${failedCount} failed`,
       },
       200,
@@ -265,4 +382,3 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     );
   }
 };
-
