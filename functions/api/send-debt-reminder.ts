@@ -7,7 +7,10 @@ import {
   normalizePhone,
   isValidPhone,
   requireAuth,
+  genId,
+  nowIso,
 } from './_helpers';
+import { loadSmsQuotaSnapshot } from './sms-quota';
 
 type Env = {
   DB?: D1Database;
@@ -23,6 +26,13 @@ export const onRequestOptions: PagesHandler = async ({ request }) => optionsResp
 const VALID_SENDERS = ['DIOCLES L', 'P HARDWARE', 'GOBA STNARY'];
 
 const toBase64 = (value: string) => btoa(value);
+
+const calculateSmsParts = (message: string): number => {
+  const len = String(message || '').length;
+  if (len === 0) return 0;
+  if (len <= 160) return 1;
+  return Math.ceil(len / 153);
+};
 
 async function sendSingleSMS(params: {
   apiKey: string;
@@ -55,11 +65,19 @@ async function sendSingleSMS(params: {
     let parsed: any = null;
     try { parsed = JSON.parse(rawText); } catch { parsed = { raw: rawText }; }
 
+    const beemExplicitFailure =
+      parsed?.successful === false ||
+      parsed?.success === false ||
+      Boolean(parsed?.error) ||
+      (typeof parsed?.code === 'number' && parsed.code >= 400);
+
+    const isSuccess = response.ok && !beemExplicitFailure;
+
     return {
-      success: response.ok && !parsed?.error,
+      success: isSuccess,
       status: response.status,
       data: parsed,
-      error: !response.ok
+      error: !isSuccess
         ? parsed?.message || parsed?.error_description || 'SMS gateway rejected request'
         : null,
     };
@@ -97,6 +115,15 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
     const phone = normalizePhone(body?.phone);
     const message = String(body?.message || '').trim();
     const sender = String(body?.sender || '').trim();
+    const quotaSource = body?.source === 'DEBT_AUTO' ? 'DEBT_AUTO' : 'DEBT_MANUAL';
+    const recipientLabel =
+      typeof body?.recipientLabel === 'string' && body.recipientLabel.trim()
+        ? body.recipientLabel.trim().slice(0, 120)
+        : phone;
+    const byUserName =
+      typeof body?.byUserName === 'string' && body.byUserName.trim()
+        ? body.byUserName.trim().slice(0, 80)
+        : null;
 
     if (!phone || !isValidPhone(phone)) {
       return json({ success: false, error: 'Namba ya simu batili' }, 400, request);
@@ -111,6 +138,38 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       return json({ success: false, error: `Sender "${sender}" hauruhusiwi` }, 400, request);
     }
 
+    const smsParts = calculateSmsParts(message);
+
+    // Server-side D1 SMS balance check before dispatching
+    if (env.DB) {
+      const currentQuota = await loadSmsQuotaSnapshot(env.DB);
+      if (currentQuota.remaining <= 0) {
+        return json(
+          {
+            success: false,
+            quotaBlocked: true,
+            quota: currentQuota,
+            error:
+              'Remaining SMS messages reached 0. All system messaging is paused until you click Add Messages.',
+          },
+          402,
+          request
+        );
+      }
+      if (currentQuota.remaining < smsParts) {
+        return json(
+          {
+            success: false,
+            quotaBlocked: true,
+            quota: currentQuota,
+            error: `Not enough SMS credits: this message requires ${smsParts} SMS parts, but only ${currentQuota.remaining} remain.`,
+          },
+          402,
+          request
+        );
+      }
+    }
+
     const result = await sendSingleSMS({
       apiKey,
       secretKey,
@@ -119,6 +178,57 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
       source_addr: sender,
     });
 
+    // Server-side D1 atomic deduction (ONLY when delivered; failed sends deduct 0)
+    let updatedQuota: any = undefined;
+    if (env.DB) {
+      const ts = nowIso();
+      const logId = genId('usage');
+
+      if (result.success) {
+        await env.DB
+          .prepare(
+            `UPDATE sms_quota
+             SET total_used = total_used + ?,
+                 updated_at = ?
+             WHERE id = 'global'`
+          )
+          .bind(smsParts, ts)
+          .run();
+
+        await env.DB
+          .prepare(
+            `INSERT INTO sms_quota_logs (
+              id, entry_type, source, units, recipients_sent, recipients_failed,
+              parts_per_message, label, note, user_id, user_name, created_at
+            ) VALUES (?, 'USAGE', ?, ?, 1, 0, ?, ?, NULL, ?, ?, ?)`
+          )
+          .bind(logId, quotaSource, smsParts, smsParts, recipientLabel, auth.userId || null, byUserName, ts)
+          .run();
+      } else {
+        await env.DB
+          .prepare(
+            `UPDATE sms_quota
+             SET failed_not_counted = failed_not_counted + 1,
+                 updated_at = ?
+             WHERE id = 'global'`
+          )
+          .bind(ts)
+          .run();
+
+        await env.DB
+          .prepare(
+            `INSERT INTO sms_quota_logs (
+              id, entry_type, source, units, recipients_sent, recipients_failed,
+              parts_per_message, label, note, user_id, user_name, created_at
+            ) VALUES (?, 'USAGE', ?, 0, 0, 1, ?, ?, NULL, ?, ?, ?)`
+          )
+          .bind(logId, quotaSource, smsParts, recipientLabel, auth.userId || null, byUserName, ts)
+          .run();
+      }
+
+      updatedQuota = await loadSmsQuotaSnapshot(env.DB);
+    }
+
     return json(
       {
         success: result.success,
@@ -126,6 +236,8 @@ export const onRequestPost: PagesHandler<Env> = async ({ request, env }) => {
         data: result.data,
         sender,
         phone,
+        smsParts: result.success ? smsParts : 0,
+        ...(updatedQuota ? { quota: updatedQuota } : {}),
       },
       200,
       request
