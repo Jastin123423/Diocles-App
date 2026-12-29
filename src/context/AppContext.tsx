@@ -86,53 +86,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    */
   const pushPendingItems = async () => {
     if (isPushingRef.current || isSyncingRef.current) return;
-    
-    const queue = db.getSyncQueue();
-    const pendingItems = queue.filter(item => item.status === 'PENDING');
-    
-    if (pendingItems.length === 0) return;
-    
+
+    const initialPending = db.getSyncQueue().filter(item => item.status === 'PENDING');
+    if (initialPending.length === 0) return;
+
     isPushingRef.current = true;
     isSyncingRef.current = true;
-    
+
     try {
-      const online = await CloudflareApi.checkConnection();
-      
-      if (online) {
-        console.log(`[Sync] Pushing ${pendingItems.length} items to cloud...`);
-        
-        const operations = pendingItems.map(item => ({
-          id: item.id,
-          operation: item.operation || item.action,
-          entityType: item.entityType,
-          entityId: item.entityId,
-          payload: item.payload,
-        }));
-        
-        const pushResult = await CloudflareApi.pushSync(operations);
-        
-        if (pushResult.success) {
-          const updatedQueue = queue.map(item => {
-            if (item.status === 'PENDING') {
-              return { ...item, status: 'SYNCED' as const };
-            }
-            return item;
-          });
-          db.saveSyncQueue(updatedQueue);
-          
-          localStorage.setItem('omnibiz_last_synced_at', new Date().toISOString());
-          
-          const state = db.getState();
-          setDbState({ ...state });
-          setSyncStatus(SyncService.getSyncStatus());
-          
-          console.log(`[Sync] Successfully pushed ${pendingItems.length} items`);
-        } else {
-          console.log('[Sync] Push failed:', pushResult);
-        }
-      } else {
-        console.log('[Sync] Offline - will retry later');
+      const pushSummary = await SyncService.pushPendingOperations();
+      if (!pushSummary.success && pushSummary.errors.length > 0) {
+        console.log('[Sync] Push completed with issues:', pushSummary.errors);
       }
+
+      const state = db.getState();
+      setDbState({ ...state });
+      setSyncStatus(SyncService.getSyncStatus());
     } catch (error) {
       console.log('[Sync] Push error:', error);
     } finally {

@@ -1,6 +1,7 @@
 import { db } from '../db/storage';
 import { Product, User } from '../types';
 import { generateUUID } from '../utils/crypto';
+import { SyncService } from './syncService';
 
 export class QuickBooksService {
   /**
@@ -16,12 +17,14 @@ INVITEM\tLED Work Light\tPART\tRechargeable 1000lm Floodlight\t24.99\t12.00\t18\
   }
 
   /**
-   * Parse QuickBooks IIF item list text and import products into local DB.
+   * Parse QuickBooks IIF item list text, save products locally in batch,
+   * enqueue CREATE_PRODUCT sync items, and push to Cloudflare D1.
    */
-  public static parseAndImportIIF(
+  public static async parseAndImportIIF(
     iifText: string,
-    currentUser: User
-  ): { success: boolean; itemsImported: number; skipped: number; error?: string } {
+    currentUser: User,
+    targetShopId?: string
+  ): Promise<{ success: boolean; itemsImported: number; skipped: number; syncedToCloud?: boolean; error?: string }> {
     if (currentUser.role !== 'ADMIN') {
       return { success: false, itemsImported: 0, skipped: 0, error: 'Only administrators can import QuickBooks files.' };
     }
@@ -32,6 +35,16 @@ INVITEM\tLED Work Light\tPART\tRechargeable 1000lm Floodlight\t24.99\t12.00\t18\
         return { success: false, itemsImported: 0, skipped: 0, error: 'Empty file provided.' };
       }
 
+      const shops = db.getShops();
+      const targetShop =
+        (targetShopId ? shops.find(s => s.id === targetShopId) : null) ||
+        shops.find(s => s.status === 'ACTIVE') ||
+        shops[0];
+
+      if (!targetShop) {
+        return { success: false, itemsImported: 0, skipped: 0, error: 'No valid shop exists. Create a shop first.' };
+      }
+
       let headerFound = false;
       let nameIdx = 1;
       let priceIdx = 4;
@@ -39,8 +52,11 @@ INVITEM\tLED Work Light\tPART\tRechargeable 1000lm Floodlight\t24.99\t12.00\t18\
       let qtyIdx = 6;
       let skuIdx = 1;
 
-      const existingProducts = db.getProducts();
-      const defaultShopId = db.getShops()[0]?.id || 'shop-1';
+      const existingProducts = [...db.getProducts()];
+      const shopDefaultCat =
+        db.getCategories().find(c => c.shopId === targetShop.id && c.status !== 'INACTIVE')?.id || '';
+      const now = new Date().toISOString();
+      const createdProducts: Product[] = [];
       let imported = 0;
       let skipped = 0;
 
@@ -63,18 +79,20 @@ INVITEM\tLED Work Light\tPART\tRechargeable 1000lm Floodlight\t24.99\t12.00\t18\
         const parts = line.split('\t');
         if (parts.length < 3) continue;
 
-        const name = parts[nameIdx] || parts[1];
+        const name = (parts[nameIdx] || parts[1] || '').trim();
         if (!name) {
           skipped++;
           continue;
         }
 
-        const sku = parts[skuIdx] || `QB-${Date.now().toString().slice(-4)}-${imported + 1}`;
-        const price = parseFloat(parts[priceIdx]) || 10;
-        const cost = parseFloat(parts[costIdx]) || 5;
-        const qty = parseInt(parts[qtyIdx], 10) || 10;
+        const sku = (parts[skuIdx] || `QB-${Date.now().toString(36).toUpperCase()}-${imported + 1}`).trim();
+        const price = Math.max(0, parseFloat(parts[priceIdx]) || 0);
+        const cost = Math.max(0, parseFloat(parts[costIdx]) || 0);
+        const qty = Math.max(0, parseInt(parts[qtyIdx], 10) || 0);
 
-        const exists = existingProducts.some(p => p.sku.toLowerCase() === sku.toLowerCase());
+        const exists = existingProducts.some(
+          p => p.shopId === targetShop.id && p.sku.toLowerCase() === sku.toLowerCase()
+        );
         if (exists) {
           skipped++;
           continue;
@@ -82,43 +100,79 @@ INVITEM\tLED Work Light\tPART\tRechargeable 1000lm Floodlight\t24.99\t12.00\t18\
 
         const newProd: Product = {
           id: generateUUID(),
-          shopId: defaultShopId,
+          shopId: targetShop.id,
           name,
           sku,
           barcode: `${Math.floor(100000000000 + Math.random() * 900000000000)}`,
-          categoryId: 'cat-electronics',
+          categoryId: shopDefaultCat,
           sellingPrice: price,
           purchasePrice: cost,
           currentStock: qty,
           minStock: 5,
           unit: 'pcs',
           status: 'ACTIVE',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          createdAt: now,
+          updatedAt: now,
         };
 
         existingProducts.unshift(newProd);
+        createdProducts.push(newProd);
         imported++;
       }
 
+      let syncedToCloud = true;
       if (imported > 0) {
-        db.saveProducts(existingProducts);
+        db.batchUpdate(() => {
+          db.saveProducts(existingProducts);
 
-        db.addAuditLog({
-          id: generateUUID(),
-          userId: currentUser.id,
-          userName: currentUser.name,
-          action: 'IMPORT_QUICKBOOKS',
-          details: `Imported ${imported} products via QuickBooks IIF format (${skipped} skipped/duplicates).`,
-          entityType: 'PRODUCT',
-          timestamp: new Date().toISOString(),
+          createdProducts.forEach(prod => {
+            db.enqueueSync({
+              id: generateUUID(),
+              operation: 'CREATE_PRODUCT',
+              entityType: 'PRODUCT',
+              entityId: prod.id,
+              payload: prod,
+              status: 'PENDING',
+              createdAt: now,
+            });
+          });
+
+          db.addImportHistory({
+            id: generateUUID(),
+            fileName: 'QuickBooks .IIF Import',
+            dataType: 'PRODUCTS',
+            totalRecords: imported + skipped,
+            successCount: imported,
+            failedCount: 0,
+            createdCount: imported,
+            updatedCount: 0,
+            importedByUserId: currentUser.id,
+            importedByName: currentUser.name,
+            createdAt: now,
+            notes: `Imported to ${targetShop.name} (${skipped} skipped/duplicates)`,
+          });
+
+          db.addAuditLog({
+            id: generateUUID(),
+            userId: currentUser.id,
+            userName: currentUser.name,
+            action: 'IMPORT_QUICKBOOKS',
+            details: `Imported ${imported} products into [${targetShop.name}] via QuickBooks IIF format (${skipped} skipped/duplicates).`,
+            entityType: 'PRODUCT',
+            shopId: targetShop.id,
+            timestamp: now,
+          });
         });
+
+        const syncRes = await SyncService.pushPendingOperations();
+        syncedToCloud = syncRes.success;
       }
 
       return {
         success: true,
         itemsImported: imported,
         skipped,
+        syncedToCloud,
       };
     } catch (err: any) {
       return {

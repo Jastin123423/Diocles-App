@@ -11,6 +11,7 @@ import {
   ImportHistoryItem,
 } from '../types';
 import { generateUUID } from '../utils/crypto';
+import { SyncService } from './syncService';
 
 // Helper to escape CSV cell
 function escapeCsvCell(val: any): string {
@@ -602,13 +603,19 @@ export class CsvDataService {
               willCreateCount++;
             }
 
+            const uniqueSku =
+              sku ||
+              `SKU-${Date.now().toString(36).toUpperCase().slice(-5)}-${String(idx + 1).padStart(3, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
+            const shopDefaultCat =
+              db.getCategories().find(c => c.shopId === resolvedShopId && c.status !== 'INACTIVE')?.id || '';
+
             parsedRecords.push({
               id: pId || generateUUID(),
               shopId: resolvedShopId,
               name,
-              sku: sku || `SKU-${Date.now().toString().slice(-6)}`,
+              sku: uniqueSku,
               barcode: barcode || `${Math.floor(100000000000 + Math.random() * 900000000000)}`,
-              categoryId: record['category_id'] || 'cat-supplies',
+              categoryId: record['category_id'] || shopDefaultCat,
               sellingPrice,
               purchasePrice,
               currentStock,
@@ -805,12 +812,12 @@ export class CsvDataService {
   }
 
   /**
-   * CONFIRM AND COMMIT IMPORT TO DATABASE
+   * CONFIRM AND COMMIT IMPORT TO DATABASE (Local + Cloudflare D1 Sync)
    */
   public static async commitImport(
     validationResult: ImportValidationResult,
     currentUser: User
-  ): Promise<{ success: boolean; importedCount: number; updatedCount: number; createdCount: number; error?: string }> {
+  ): Promise<{ success: boolean; importedCount: number; updatedCount: number; createdCount: number; syncedToCloud?: boolean; error?: string }> {
     if (currentUser.role !== 'ADMIN') {
       return { success: false, importedCount: 0, updatedCount: 0, createdCount: 0, error: 'Permission Denied: Only Admin can import CSV data.' };
     }
@@ -824,224 +831,306 @@ export class CsvDataService {
     let updatedCount = 0;
     let createdCount = 0;
 
-    switch (dataType) {
-      case 'PRODUCTS': {
-        const products = db.getProducts();
-        const updatedProductsMap = new Map<string, Product>();
-        products.forEach(p => updatedProductsMap.set(p.id, p));
+    db.batchUpdate(() => {
+      switch (dataType) {
+        case 'PRODUCTS': {
+          const products = db.getProducts();
+          const updatedProductsMap = new Map<string, Product>();
+          products.forEach(p => updatedProductsMap.set(p.id, p));
 
-        for (const item of parsedRecords) {
-          if (updatedProductsMap.has(item.id)) {
-            const current = updatedProductsMap.get(item.id)!;
-            updatedProductsMap.set(item.id, {
-              ...current,
-              shopId: item.shopId,
-              name: item.name,
-              sku: item.sku,
-              barcode: item.barcode,
-              categoryId: item.categoryId,
-              sellingPrice: item.sellingPrice,
-              purchasePrice: item.purchasePrice,
-              currentStock: item.currentStock,
-              minStock: item.minStock,
-              unit: item.unit,
-              status: item.status,
-              updatedAt: now,
-            });
-            updatedCount++;
-          } else {
-            const newProd: Product = {
-              id: item.id,
-              shopId: item.shopId,
-              name: item.name,
-              sku: item.sku,
-              barcode: item.barcode,
-              categoryId: item.categoryId,
-              sellingPrice: item.sellingPrice,
-              purchasePrice: item.purchasePrice,
-              currentStock: item.currentStock,
-              minStock: item.minStock,
-              unit: item.unit,
-              status: item.status,
-              createdAt: now,
-              updatedAt: now,
-            };
-            updatedProductsMap.set(newProd.id, newProd);
-            createdCount++;
+          for (const item of parsedRecords) {
+            if (updatedProductsMap.has(item.id)) {
+              const current = updatedProductsMap.get(item.id)!;
+              const updatedProd: Product = {
+                ...current,
+                shopId: item.shopId,
+                name: item.name,
+                sku: item.sku,
+                barcode: item.barcode,
+                categoryId: item.categoryId,
+                sellingPrice: item.sellingPrice,
+                purchasePrice: item.purchasePrice,
+                currentStock: item.currentStock,
+                minStock: item.minStock,
+                unit: item.unit,
+                status: item.status,
+                updatedAt: now,
+              };
+              updatedProductsMap.set(item.id, updatedProd);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'UPDATE_PRODUCT',
+                entityType: 'PRODUCT',
+                entityId: updatedProd.id,
+                payload: updatedProd,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              updatedCount++;
+            } else {
+              const newProd: Product = {
+                id: item.id,
+                shopId: item.shopId,
+                name: item.name,
+                sku: item.sku,
+                barcode: item.barcode,
+                categoryId: item.categoryId,
+                sellingPrice: item.sellingPrice,
+                purchasePrice: item.purchasePrice,
+                currentStock: item.currentStock,
+                minStock: item.minStock,
+                unit: item.unit,
+                status: item.status,
+                createdAt: now,
+                updatedAt: now,
+              };
+              updatedProductsMap.set(newProd.id, newProd);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'CREATE_PRODUCT',
+                entityType: 'PRODUCT',
+                entityId: newProd.id,
+                payload: newProd,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              createdCount++;
+            }
           }
+
+          db.saveProducts(Array.from(updatedProductsMap.values()));
+          break;
         }
 
-        db.saveProducts(Array.from(updatedProductsMap.values()));
-        break;
-      }
+        case 'EXPENSES': {
+          const expenses = db.getExpenses();
+          const expenseMap = new Map<string, Expense>();
+          expenses.forEach(e => expenseMap.set(e.id, e));
 
-      case 'EXPENSES': {
-        const expenses = db.getExpenses();
-        const expenseMap = new Map<string, Expense>();
-        expenses.forEach(e => expenseMap.set(e.id, e));
-
-        for (const item of parsedRecords) {
-          if (expenseMap.has(item.id)) {
-            const current = expenseMap.get(item.id)!;
-            expenseMap.set(item.id, {
-              ...current,
-              shopId: item.shopId,
-              shopName: item.shopName,
-              isCompanyExpense: item.isCompanyExpense,
-              category: item.category,
-              title: item.title,
-              description: item.description,
-              amount: item.amount,
-              paymentMethod: item.paymentMethod,
-              date: item.date,
-              reference: item.reference,
-            });
-            updatedCount++;
-          } else {
-            const newExp: Expense = {
-              id: item.id,
-              shopId: item.shopId,
-              shopName: item.shopName,
-              isCompanyExpense: item.isCompanyExpense,
-              category: item.category,
-              title: item.title,
-              description: item.description,
-              amount: item.amount,
-              paymentMethod: item.paymentMethod,
-              date: item.date,
-              reference: item.reference,
-              createdByUserId: currentUser.id,
-              createdByName: currentUser.name,
-              createdAt: now,
-            };
-            expenseMap.set(newExp.id, newExp);
-            createdCount++;
+          for (const item of parsedRecords) {
+            if (expenseMap.has(item.id)) {
+              const current = expenseMap.get(item.id)!;
+              const updatedExp: Expense = {
+                ...current,
+                shopId: item.shopId,
+                shopName: item.shopName,
+                isCompanyExpense: item.isCompanyExpense,
+                category: item.category,
+                title: item.title,
+                description: item.description,
+                amount: item.amount,
+                paymentMethod: item.paymentMethod,
+                date: item.date,
+                reference: item.reference,
+              };
+              expenseMap.set(item.id, updatedExp);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'CREATE_EXPENSE',
+                entityType: 'EXPENSE',
+                entityId: updatedExp.id,
+                payload: updatedExp,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              updatedCount++;
+            } else {
+              const newExp: Expense = {
+                id: item.id,
+                shopId: item.shopId,
+                shopName: item.shopName,
+                isCompanyExpense: item.isCompanyExpense,
+                category: item.category,
+                title: item.title,
+                description: item.description,
+                amount: item.amount,
+                paymentMethod: item.paymentMethod,
+                date: item.date,
+                reference: item.reference,
+                createdByUserId: currentUser.id,
+                createdByName: currentUser.name,
+                createdAt: now,
+              };
+              expenseMap.set(newExp.id, newExp);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'CREATE_EXPENSE',
+                entityType: 'EXPENSE',
+                entityId: newExp.id,
+                payload: newExp,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              createdCount++;
+            }
           }
+
+          db.saveExpenses(Array.from(expenseMap.values()));
+          break;
         }
 
-        db.saveExpenses(Array.from(expenseMap.values()));
-        break;
-      }
+        case 'SHOPS': {
+          const shops = db.getShops();
+          const shopMap = new Map<string, Shop>();
+          shops.forEach(s => shopMap.set(s.id, s));
 
-      case 'SHOPS': {
-        const shops = db.getShops();
-        const shopMap = new Map<string, Shop>();
-        shops.forEach(s => shopMap.set(s.id, s));
-
-        for (const item of parsedRecords) {
-          if (shopMap.has(item.id)) {
-            const current = shopMap.get(item.id)!;
-            shopMap.set(item.id, {
-              ...current,
-              name: item.name,
-              code: item.code,
-              description: item.description,
-              address: item.address,
-              phone: item.phone,
-              status: item.status,
-              updatedAt: now,
-            });
-            updatedCount++;
-          } else {
-            const newShop: Shop = {
-              id: item.id,
-              name: item.name,
-              code: item.code,
-              description: item.description,
-              address: item.address,
-              phone: item.phone,
-              status: item.status,
-              createdAt: now,
-              updatedAt: now,
-            };
-            shopMap.set(newShop.id, newShop);
-            createdCount++;
+          for (const item of parsedRecords) {
+            if (shopMap.has(item.id)) {
+              const current = shopMap.get(item.id)!;
+              const updatedShop: Shop = {
+                ...current,
+                name: item.name,
+                code: item.code,
+                description: item.description,
+                address: item.address,
+                phone: item.phone,
+                status: item.status,
+                updatedAt: now,
+              };
+              shopMap.set(item.id, updatedShop);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'UPDATE_SHOP',
+                entityType: 'SHOP',
+                entityId: updatedShop.id,
+                payload: updatedShop,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              updatedCount++;
+            } else {
+              const newShop: Shop = {
+                id: item.id,
+                name: item.name,
+                code: item.code,
+                description: item.description,
+                address: item.address,
+                phone: item.phone,
+                status: item.status,
+                createdAt: now,
+                updatedAt: now,
+              };
+              shopMap.set(newShop.id, newShop);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'CREATE_SHOP',
+                entityType: 'SHOP',
+                entityId: newShop.id,
+                payload: newShop,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              createdCount++;
+            }
           }
+
+          db.saveShops(Array.from(shopMap.values()));
+          break;
         }
 
-        db.saveShops(Array.from(shopMap.values()));
-        break;
-      }
+        case 'SELLERS': {
+          const users = db.getUsers();
+          const userMap = new Map<string, User>();
+          users.forEach(u => userMap.set(u.id, u));
 
-      case 'SELLERS': {
-        const users = db.getUsers();
-        const userMap = new Map<string, User>();
-        users.forEach(u => userMap.set(u.id, u));
+          for (const item of parsedRecords) {
+            const existingByUsername = users.find(u => u.username === item.username);
+            const targetId = item.id || existingByUsername?.id;
 
-        for (const item of parsedRecords) {
-          const existingByUsername = users.find(u => u.username === item.username);
-          const targetId = item.id || existingByUsername?.id;
-
-          if (targetId && userMap.has(targetId)) {
-            const current = userMap.get(targetId)!;
-            userMap.set(targetId, {
-              ...current,
-              name: item.name,
-              color: item.color,
-              status: item.status,
-              assignedShopIds: item.assignedShopIds,
-              updatedAt: now,
-            });
-            updatedCount++;
-          } else {
-            const newUser: User = {
-              id: item.id,
-              username: item.username,
-              name: item.name,
-              role: 'SELLER',
-              passwordHash: '1f654b0369806ee3921160ce398a63e9f456c68e1467448375e24cf8df5d0648', // default "seller123"
-              color: item.color,
-              status: item.status,
-              assignedShopIds: item.assignedShopIds,
-              createdAt: now,
-              updatedAt: now,
-            };
-            userMap.set(newUser.id, newUser);
-            createdCount++;
+            if (targetId && userMap.has(targetId)) {
+              const current = userMap.get(targetId)!;
+              const updatedUser: User = {
+                ...current,
+                name: item.name,
+                color: item.color,
+                status: item.status,
+                assignedShopIds: item.assignedShopIds,
+                updatedAt: now,
+              };
+              userMap.set(targetId, updatedUser);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'UPDATE_SELLER',
+                entityType: 'USER',
+                entityId: updatedUser.id,
+                payload: updatedUser,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              updatedCount++;
+            } else {
+              const newUser: User = {
+                id: item.id,
+                username: item.username,
+                name: item.name,
+                role: 'SELLER',
+                passwordHash: '1f654b0369806ee3921160ce398a63e9f456c68e1467448375e24cf8df5d0648', // default "seller123"
+                color: item.color,
+                status: item.status,
+                assignedShopIds: item.assignedShopIds,
+                createdAt: now,
+                updatedAt: now,
+              };
+              userMap.set(newUser.id, newUser);
+              db.enqueueSync({
+                id: generateUUID(),
+                operation: 'CREATE_SELLER',
+                entityType: 'USER',
+                entityId: newUser.id,
+                payload: newUser,
+                status: 'PENDING',
+                createdAt: now,
+              });
+              createdCount++;
+            }
           }
-        }
 
-        db.saveUsers(Array.from(userMap.values()));
-        break;
+          db.saveUsers(Array.from(userMap.values()));
+          break;
+        }
       }
-    }
+
+      const totalImported = createdCount + updatedCount;
+
+      // Record in Import History
+      const historyItem: ImportHistoryItem = {
+        id: generateUUID(),
+        fileName,
+        dataType,
+        totalRecords: validationResult.totalRows,
+        successCount: totalImported,
+        failedCount: validationResult.errors.length,
+        createdCount,
+        updatedCount,
+        importedByUserId: currentUser.id,
+        importedByName: currentUser.name,
+        createdAt: now,
+        notes: `Imported ${totalImported} records (${createdCount} created, ${updatedCount} updated). ${validationResult.warnings.length} warnings.`,
+      };
+      db.addImportHistory(historyItem);
+
+      // Audit Log
+      db.addAuditLog({
+        id: generateUUID(),
+        userId: currentUser.id,
+        userName: currentUser.name,
+        action: 'IMPORT',
+        details: `Imported ${dataType} CSV "${fileName}": ${createdCount} created, ${updatedCount} updated.`,
+        entityType: 'IMPORT',
+        entityId: historyItem.id,
+        timestamp: now,
+      });
+    });
 
     const totalImported = createdCount + updatedCount;
-
-    // Record in Import History
-    const historyItem: ImportHistoryItem = {
-      id: generateUUID(),
-      fileName,
-      dataType,
-      totalRecords: validationResult.totalRows,
-      successCount: totalImported,
-      failedCount: validationResult.errors.length,
-      createdCount,
-      updatedCount,
-      importedByUserId: currentUser.id,
-      importedByName: currentUser.name,
-      createdAt: now,
-      notes: `Imported ${totalImported} records (${createdCount} created, ${updatedCount} updated). ${validationResult.warnings.length} warnings.`,
-    };
-    db.addImportHistory(historyItem);
-
-    // Audit Log
-    db.addAuditLog({
-      id: generateUUID(),
-      userId: currentUser.id,
-      userName: currentUser.name,
-      action: 'IMPORT',
-      details: `Imported ${dataType} CSV "${fileName}": ${createdCount} created, ${updatedCount} updated.`,
-      entityType: 'IMPORT',
-      entityId: historyItem.id,
-      timestamp: now,
-    });
+    const syncResult = await SyncService.pushPendingOperations();
 
     return {
       success: true,
       importedCount: totalImported,
       createdCount,
       updatedCount,
+      syncedToCloud: syncResult.success,
     };
   }
 

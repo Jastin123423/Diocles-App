@@ -63,79 +63,188 @@ export class SyncService {
     };
   }
 
-  public static async processSyncQueue(currentUser?: User, force: boolean = false): Promise<{ success: boolean; processedCount: number; message?: string }> {
-    if (!force && !this.shouldSync() && !this.isSyncing) {
-      return { success: true, processedCount: 0, message: 'Sync skipped - no pending changes' };
+  private static pushPromise: Promise<{
+    success: boolean;
+    processedCount: number;
+    failedCount: number;
+    errors: { id?: string; operation?: string; error: string }[];
+    message: string;
+  }> | null = null;
+
+  /**
+   * Shared, mutex-protected FIFO chunked cloud push.
+   * Safe to call from both AppContext db.subscribe and bulk import services concurrently:
+   * concurrent callers await the same in-flight push without duplicate HTTP requests or stale-queue overwrites.
+   */
+  public static async pushPendingOperations(): Promise<{
+    success: boolean;
+    processedCount: number;
+    failedCount: number;
+    errors: { id?: string; operation?: string; error: string }[];
+    message: string;
+  }> {
+    if (this.pushPromise) {
+      return this.pushPromise;
     }
 
-    const online = await CloudflareApi.checkConnection();
+    this.pushPromise = (async () => {
+      const initialPending = db.getSyncQueue().filter(item => item.status === 'PENDING');
+      if (initialPending.length === 0) {
+        return {
+          success: true,
+          processedCount: 0,
+          failedCount: 0,
+          errors: [],
+          message: 'No pending items to sync.',
+        };
+      }
 
-    if (!online) {
-      return { success: false, processedCount: 0, message: 'Offline mode: Working locally. Will sync when online.' };
-    }
+      const online = await CloudflareApi.checkConnection();
+      if (!online) {
+        return {
+          success: false,
+          processedCount: 0,
+          failedCount: initialPending.length,
+          errors: [{ error: 'Offline: Cannot reach cloud server.' }],
+          message: 'Offline mode: Saved locally. Will sync automatically when online.',
+        };
+      }
 
-    if (SyncService.isSyncing) {
-      return { success: false, processedCount: 0, message: 'Sync already in progress' };
-    }
+      SyncService.isSyncing = true;
+      this.lastSyncAttempt = Date.now();
 
-    SyncService.isSyncing = true;
-    this.lastSyncAttempt = Date.now();
+      const CHUNK_SIZE = 25;
+      let totalProcessed = 0;
+      const allErrors: { id?: string; operation?: string; error: string }[] = [];
+      const failedIdsThisCycle = new Set<string>();
+
+      try {
+        while (true) {
+          // Re-read fresh queue each iteration and process oldest-first (FIFO)
+          const pendingItems = db
+            .getSyncQueue()
+            .filter(item => item.status === 'PENDING' && !failedIdsThisCycle.has(item.id))
+            .reverse();
+
+          if (pendingItems.length === 0) break;
+
+          const batch = pendingItems.slice(0, CHUNK_SIZE);
+          const operations = batch.map(item => ({
+            id: item.id,
+            operation: item.operation || item.action,
+            entityType: item.entityType,
+            entityId: item.entityId,
+            payload: item.payload,
+          }));
+
+          const pushResult = await CloudflareApi.pushSync(operations);
+
+          const succeededIds = new Set<string>();
+          if (Array.isArray(pushResult.results) && pushResult.results.length > 0) {
+            pushResult.results.forEach((r: any) => {
+              if (r?.id && r.success !== false) succeededIds.add(r.id);
+            });
+          } else if (pushResult.success) {
+            batch.forEach(item => succeededIds.add(item.id));
+          }
+
+          if (Array.isArray(pushResult.errors)) {
+            pushResult.errors.forEach((e: any) => {
+              allErrors.push({
+                id: e?.id,
+                operation: e?.operation,
+                error: e?.error || 'Unknown sync error',
+              });
+              if (e?.id) failedIdsThisCycle.add(e.id);
+            });
+          }
+
+          batch.forEach(item => {
+            if (!succeededIds.has(item.id)) {
+              failedIdsThisCycle.add(item.id);
+            }
+          });
+
+          if (succeededIds.size > 0) {
+            totalProcessed += succeededIds.size;
+            // CRITICAL: Re-read FRESH queue so items enqueued mid-flight are NEVER wiped
+            const latestQueue = db.getSyncQueue();
+            const updatedQueue = latestQueue.map(item =>
+              succeededIds.has(item.id) ? { ...item, status: 'SYNCED' as const } : item
+            );
+            db.saveSyncQueue(updatedQueue);
+
+            this.lastSyncedAt = new Date().toISOString();
+            localStorage.setItem('omnibiz_last_synced_at', this.lastSyncedAt);
+          }
+        }
+
+        const failedCount = allErrors.length || failedIdsThisCycle.size;
+        return {
+          success: failedCount === 0,
+          processedCount: totalProcessed,
+          failedCount,
+          errors: allErrors,
+          message:
+            failedCount === 0
+              ? `Synced ${totalProcessed} record(s) to cloud database.`
+              : `Synced ${totalProcessed} record(s), ${failedCount} failed.`,
+        };
+      } catch (error: any) {
+        return {
+          success: false,
+          processedCount: totalProcessed,
+          failedCount: this.getPendingCount(),
+          errors: [{ error: error.message || 'Cloud sync failed' }],
+          message: `Cloud sync failed: ${error.message || 'Network error'}`,
+        };
+      } finally {
+        SyncService.isSyncing = false;
+      }
+    })();
 
     try {
-      const queue = db.getSyncQueue();
-      const pendingItems = queue.filter(item => item.status === 'PENDING');
-
-      if (pendingItems.length > 0) {
-        const operations = pendingItems.map(item => ({
-          id: item.id,
-          operation: item.operation || item.action,
-          entityType: item.entityType,
-          entityId: item.entityId,
-          payload: item.payload,
-        }));
-
-        const pushResult = await CloudflareApi.pushSync(operations);
-
-        if (pushResult.success) {
-          const updatedQueue = queue.map(item => {
-            if (item.status === 'PENDING') {
-              return { ...item, status: 'SYNCED' as const };
-            }
-            return item;
-          });
-          db.saveSyncQueue(updatedQueue);
-
-          this.lastSyncedAt = new Date().toISOString();
-          localStorage.setItem('omnibiz_last_synced_at', this.lastSyncedAt);
-        }
-      }
-
-      if (pendingItems.length > 0 || this.hasLocalChanges) {
-        const pullResult = await CloudflareApi.pullSync(this.lastSyncedAt || undefined);
-
-        if (pullResult.success && pullResult.data) {
-          this.applyCloudData(pullResult.data);
-          this.lastSyncedAt = new Date().toISOString();
-          localStorage.setItem('omnibiz_last_synced_at', this.lastSyncedAt);
-        }
-      }
-
-      this.hasLocalChanges = false;
-      SyncService.isSyncing = false;
-
-      return {
-        success: true,
-        processedCount: pendingItems.length,
-        message: `Cloud sync complete: ${pendingItems.length} pushed, cloud data pulled.`,
-      };
-    } catch (error: any) {
-      SyncService.isSyncing = false;
-      return {
-        success: false,
-        processedCount: 0,
-        message: `Cloud sync failed: ${error.message}. Working offline.`,
-      };
+      return await this.pushPromise;
+    } finally {
+      this.pushPromise = null;
     }
+  }
+
+  public static async processSyncQueue(
+    currentUser?: User,
+    force: boolean = false
+  ): Promise<{
+    success: boolean;
+    processedCount: number;
+    failedCount?: number;
+    errors?: { id?: string; operation?: string; error: string }[];
+    message?: string;
+  }> {
+    if (!force && !this.shouldSync() && !this.isSyncing) {
+      return { success: true, processedCount: 0, failedCount: 0, message: 'Sync skipped - no pending changes' };
+    }
+
+    const pushSummary = await this.pushPendingOperations();
+
+    // Pull latest cloud data if push succeeded or forced while online
+    try {
+      if (pushSummary.processedCount > 0 || this.hasLocalChanges || force) {
+        const online = await CloudflareApi.checkConnection();
+        if (online) {
+          const pullResult = await CloudflareApi.pullSync(this.lastSyncedAt || undefined);
+          if (pullResult.success && pullResult.data) {
+            this.applyCloudData(pullResult.data);
+            this.lastSyncedAt = new Date().toISOString();
+            localStorage.setItem('omnibiz_last_synced_at', this.lastSyncedAt);
+          }
+        }
+      }
+      this.hasLocalChanges = false;
+    } catch (err: any) {
+      console.warn('[Sync] Post-push pull warning:', err?.message || err);
+    }
+
+    return pushSummary;
   }
 
   public static async simulateServerSync(): Promise<{ success: boolean; syncedCount: number }> {

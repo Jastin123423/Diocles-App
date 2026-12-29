@@ -117,6 +117,11 @@ export async function onRequestPost(context: any) {
     }
   }
 
+  const safeSku =
+    (typeof product.sku === 'string' && product.sku.trim()) ||
+    `SKU-${Date.now().toString(36).toUpperCase()}-${String(id).slice(0, 6)}`;
+  const safeCategoryId = typeof product.categoryId === 'string' ? product.categoryId.trim() : '';
+
   await env.DB.prepare(`
     INSERT INTO products (
       id, shop_id, name, sku, barcode, category_id,
@@ -131,11 +136,23 @@ export async function onRequestPost(context: any) {
       current_stock = excluded.current_stock, min_stock = excluded.min_stock,
       unit = excluded.unit, status = excluded.status, updated_at = excluded.updated_at
   `).bind(
-    id, product.shopId, product.name, product.sku, product.barcode || null,
-    product.categoryId, product.sellingPrice || 0, product.proposedSellingPrice || null,
-    product.purchasePrice || 0, product.currentStock || 0, product.minStock || 5,
-    product.unit || 'pcs', product.status || 'ACTIVE',
-    product.createdAt || now, now
+    id,
+    String(product.shopId),
+    String(product.name || '').trim(),
+    safeSku,
+    product.barcode ? String(product.barcode).trim() : null,
+    safeCategoryId,
+    Number(product.sellingPrice) || 0,
+    product.proposedSellingPrice !== undefined && product.proposedSellingPrice !== null
+      ? Number(product.proposedSellingPrice)
+      : null,
+    Number(product.purchasePrice) || 0,
+    Number(product.currentStock) || 0,
+    product.minStock !== undefined && product.minStock !== null ? Number(product.minStock) : 5,
+    product.unit ? String(product.unit).trim() : 'pcs',
+    product.status || 'ACTIVE',
+    product.createdAt || now,
+    now
   ).run();
 
   return new Response(JSON.stringify({ success: true, id }), {

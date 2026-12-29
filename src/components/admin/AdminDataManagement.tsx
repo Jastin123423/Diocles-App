@@ -52,6 +52,7 @@ export const AdminDataManagement: React.FC = () => {
   const [isCommitting, setIsCommitting] = useState(false);
 
   // QuickBooks Import state
+  const [qbShopId, setQbShopId] = useState<string>('');
   const [qbImportText, setQbImportText] = useState('');
   const [qbImportResult, setQbImportResult] = useState<any>(null);
   const [isProcessingQB, setIsProcessingQB] = useState(false);
@@ -397,19 +398,31 @@ export const AdminDataManagement: React.FC = () => {
     setQbImportResult(null);
   };
 
-  const handleExecuteQBImport = () => {
+  const handleExecuteQBImport = async () => {
     if (!qbImportText.trim()) return;
 
     setIsProcessingQB(true);
-    const result = QuickBooksService.parseAndImportIIF(qbImportText, currentUser);
+    const result = await QuickBooksService.parseAndImportIIF(
+      qbImportText,
+      currentUser,
+      qbShopId || undefined
+    );
     setIsProcessingQB(false);
     setQbImportResult(result);
 
     if (result.success) {
       addToast({
-        type: 'success',
-        title: 'QuickBooks Import Complete',
-        description: `Imported ${result.itemsImported} products from QuickBooks export.`,
+        type: result.syncedToCloud ? 'success' : 'warning',
+        title: result.syncedToCloud ? 'QuickBooks Import Synced' : 'Imported Locally (Sync Pending)',
+        description: result.syncedToCloud
+          ? `Imported ${result.itemsImported} products and saved to cloud database (${result.skipped} skipped).`
+          : `Imported ${result.itemsImported} products locally. They will sync to database automatically when online.`,
+      });
+    } else {
+      addToast({
+        type: 'error',
+        title: 'QuickBooks Import Failed',
+        description: result.error || 'Could not import QuickBooks file.',
       });
     }
   };
@@ -424,7 +437,13 @@ export const AdminDataManagement: React.FC = () => {
       addToast({
         type: 'success',
         title: 'Sync Successful',
-        description: `Synchronized ${result.processedCount} local transactions with cloud.`,
+        description: `Synchronized ${result.processedCount} local transactions with cloud database.`,
+      });
+    } else {
+      addToast({
+        type: 'warning',
+        title: 'Sync Notice',
+        description: result.message || `${result.failedCount || 0} item(s) could not be synced yet.`,
       });
     }
   };
@@ -589,12 +608,12 @@ export const AdminDataManagement: React.FC = () => {
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                      Excel File (.xlsx / .xls) <span className="text-rose-400">*</span>
+                      Excel / CSV File (.xlsx / .xls / .csv) <span className="text-rose-400">*</span>
                     </label>
                     <input
                       ref={excelInputRef}
                       type="file"
-                      accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                      accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
                       disabled={!excelShopId}
                       onChange={async e => {
                         const file = e.target.files?.[0];
@@ -673,17 +692,27 @@ export const AdminDataManagement: React.FC = () => {
                             const res = await ExcelImportService.commitImport(
                               excelParseResult.rows,
                               excelShopId,
-                              currentUser
+                              currentUser,
+                              excelFile?.name
                             );
                             setIsCommitting(false);
 
-                            if (res.errors.length === 0) {
+                            const shopName = shops.find(s => s.id === excelShopId)?.name || 'selected shop';
+
+                            if (res.errors.length === 0 && res.syncedToCloud) {
                               addToast({
                                 type: 'success',
-                                title: 'Import Successful',
-                                description: `${res.created} created, ${res.updated} updated in ${
-                                  shops.find(s => s.id === excelShopId)?.name
-                                }.`,
+                                title: 'Imported & Saved to Database',
+                                description: `${res.created} created, ${res.updated} updated in ${shopName} and synced to cloud database.`,
+                              });
+                              setExcelParseResult(null);
+                              setExcelFile(null);
+                              if (excelInputRef.current) excelInputRef.current.value = '';
+                            } else if (res.errors.length === 0 && !res.syncedToCloud) {
+                              addToast({
+                                type: 'warning',
+                                title: 'Imported Locally (Sync Pending)',
+                                description: `${res.created} created, ${res.updated} updated in ${shopName}. ${res.pendingSyncCount} item(s) queued to sync when online.`,
                               });
                               setExcelParseResult(null);
                               setExcelFile(null);
@@ -692,7 +721,7 @@ export const AdminDataManagement: React.FC = () => {
                               addToast({
                                 type: 'error',
                                 title: 'Import Completed with Errors',
-                                description: `${res.created} created, ${res.updated} updated, ${res.errors.length} failed.`,
+                                description: `${res.created} created, ${res.updated} updated. ${res.errors[0] || `${res.errors.length} error(s).`}`,
                               });
                             }
                           }}
@@ -702,7 +731,7 @@ export const AdminDataManagement: React.FC = () => {
                           <CheckCircle2 className="w-4 h-4" />
                           <span>
                             {isCommitting
-                              ? 'Importing...'
+                              ? 'Importing & Syncing to DB...'
                               : `Confirm & Import to ${shops.find(s => s.id === excelShopId)?.name}`}
                           </span>
                         </button>
@@ -715,14 +744,16 @@ export const AdminDataManagement: React.FC = () => {
                       <span className="text-[10px] text-slate-400 uppercase tracking-wider block mb-1">
                         Total Rows
                       </span>
-                      <span className="text-sm font-bold text-slate-200">{excelParseResult.rows.length}</span>
+                      <span className="text-sm font-bold text-slate-200">
+                        {excelParseResult.totalRows ?? (excelParseResult.rows.length + excelParseResult.errors.length)}
+                      </span>
                     </div>
                     <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 text-center">
                       <span className="text-[10px] text-emerald-400 uppercase tracking-wider block mb-1">
                         Ready to Import
                       </span>
                       <span className="text-sm font-bold text-emerald-400">
-                        {excelParseResult.rows.length - excelParseResult.errors.length}
+                        {excelParseResult.rows.length}
                       </span>
                     </div>
                     <div className="p-3 bg-slate-950 rounded-lg border border-slate-800 text-center">
@@ -1163,6 +1194,24 @@ export const AdminDataManagement: React.FC = () => {
             </button>
           </div>
 
+          <div className="max-w-sm">
+            <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+              Target Shop
+            </label>
+            <select
+              value={qbShopId}
+              onChange={e => setQbShopId(e.target.value)}
+              className="w-full bg-slate-950 text-xs text-white px-3 py-2 rounded-lg border border-slate-800 focus:outline-none focus:border-blue-500"
+            >
+              <option value="">Default Active Shop ({shops.find(s => s.status === 'ACTIVE')?.name || shops[0]?.name || 'None'})</option>
+              {shops.map(sh => (
+                <option key={sh.id} value={sh.id}>
+                  🏪 {sh.name} ({sh.code || 'UNIT'})
+                </option>
+              ))}
+            </select>
+          </div>
+
           <textarea
             rows={8}
             value={qbImportText}
@@ -1176,12 +1225,14 @@ export const AdminDataManagement: React.FC = () => {
             disabled={isProcessingQB || !qbImportText.trim()}
             className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow transition disabled:opacity-50"
           >
-            {isProcessingQB ? 'Processing IIF...' : 'Import Products from IIF'}
+            {isProcessingQB ? 'Importing & Syncing to DB...' : 'Import Products from IIF'}
           </button>
 
           {qbImportResult && (
             <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 text-xs text-slate-300">
-              <span className="font-bold text-emerald-400">Result:</span> Imported {qbImportResult.itemsImported} products.
+              <span className="font-bold text-emerald-400">Result:</span> Imported {qbImportResult.itemsImported} products
+              {qbImportResult.skipped > 0 ? ` (${qbImportResult.skipped} skipped)` : ''}
+              {qbImportResult.syncedToCloud ? ' • Synced to cloud database.' : ' • Saved locally (pending cloud sync).'}
             </div>
           )}
         </div>

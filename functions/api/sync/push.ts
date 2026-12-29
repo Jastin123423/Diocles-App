@@ -374,36 +374,85 @@ async function upsertShop(db: any, shop: any) {
 }
 
 async function upsertProduct(db: any, product: any) {
-  await db.prepare(`
-    INSERT INTO products (
-      id, shop_id, name, sku, barcode, category_id,
-      selling_price, proposed_selling_price, purchase_price,
-      current_stock, min_stock, unit, status, image_url, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      shop_id = excluded.shop_id,
-      name = excluded.name,
-      sku = excluded.sku,
-      barcode = excluded.barcode,
-      category_id = excluded.category_id,
-      selling_price = excluded.selling_price,
-      proposed_selling_price = excluded.proposed_selling_price,
-      purchase_price = excluded.purchase_price,
-      current_stock = excluded.current_stock,
-      min_stock = excluded.min_stock,
-      unit = excluded.unit,
-      status = excluded.status,
-      image_url = excluded.image_url,
-      updated_at = excluded.updated_at
-  `).bind(
-    product.id, product.shopId, product.name, product.sku, product.barcode || null,
-    product.categoryId, product.sellingPrice || 0, product.proposedSellingPrice || null,
-    product.purchasePrice || 0, product.currentStock || 0, product.minStock || 5,
-    product.unit || 'pcs', product.status || 'ACTIVE',
-    product.imageUrl || product.image_url || null,
-    product.createdAt || new Date().toISOString(), product.updatedAt || new Date().toISOString()
-  ).run();
+  if (!product?.id || !product?.shopId || !product?.name) {
+    throw new Error('Invalid product payload: id, shopId, and name are required.');
+  }
+
+  const now = new Date().toISOString();
+  const baseSku =
+    (typeof product.sku === 'string' && product.sku.trim()) ||
+    `SKU-${Date.now().toString(36).toUpperCase()}-${String(product.id).slice(0, 6)}`;
+  const initialCategoryId =
+    typeof product.categoryId === 'string' ? product.categoryId.trim() : '';
+
+  const runUpsert = async (skuVal: string, categoryVal: string | null) => {
+    await db.prepare(`
+      INSERT INTO products (
+        id, shop_id, name, sku, barcode, category_id,
+        selling_price, proposed_selling_price, purchase_price,
+        current_stock, min_stock, unit, status, image_url, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        shop_id = excluded.shop_id,
+        name = excluded.name,
+        sku = excluded.sku,
+        barcode = excluded.barcode,
+        category_id = excluded.category_id,
+        selling_price = excluded.selling_price,
+        proposed_selling_price = excluded.proposed_selling_price,
+        purchase_price = excluded.purchase_price,
+        current_stock = excluded.current_stock,
+        min_stock = excluded.min_stock,
+        unit = excluded.unit,
+        status = excluded.status,
+        image_url = excluded.image_url,
+        updated_at = excluded.updated_at
+    `).bind(
+      String(product.id),
+      String(product.shopId),
+      String(product.name).trim(),
+      skuVal,
+      product.barcode ? String(product.barcode).trim() : null,
+      categoryVal,
+      Number(product.sellingPrice) || 0,
+      product.proposedSellingPrice !== undefined && product.proposedSellingPrice !== null
+        ? Number(product.proposedSellingPrice)
+        : null,
+      Number(product.purchasePrice) || 0,
+      Number(product.currentStock) || 0,
+      product.minStock !== undefined && product.minStock !== null ? Number(product.minStock) : 5,
+      product.unit ? String(product.unit).trim() : 'pcs',
+      product.status || 'ACTIVE',
+      product.imageUrl || product.image_url || null,
+      product.createdAt || now,
+      product.updatedAt || now
+    ).run();
+  };
+
+  let currentSku = baseSku;
+  let currentCategory: string | null = initialCategoryId;
+
+  try {
+    await runUpsert(currentSku, currentCategory);
+  } catch (err: any) {
+    const msg = String(err?.message || err || '');
+    if (msg.toUpperCase().includes('UNIQUE')) {
+      // Disambiguate SKU if another product already holds it in D1
+      currentSku = `${baseSku}-${String(product.id).slice(0, 6)}`;
+      await runUpsert(currentSku, currentCategory);
+    } else if (msg.toUpperCase().includes('FOREIGN KEY')) {
+      // Resolve an existing category in the target shop (or null if none exists)
+      const fallbackCat = await db
+        .prepare('SELECT id FROM categories WHERE shop_id = ? LIMIT 1')
+        .bind(String(product.shopId))
+        .first();
+      currentCategory = fallbackCat?.id || null;
+      await runUpsert(currentSku, currentCategory);
+    } else {
+      throw err;
+    }
+  }
 
   if (product.images && Array.isArray(product.images) && product.images.length > 0) {
     for (let i = 0; i < product.images.length; i++) {
@@ -853,6 +902,11 @@ async function upsertUser(db: any, user: any) {
 }
 
 async function recordStockAdjustment(db: any, movement: any) {
+  if (!movement?.productId || !movement?.shopId) {
+    throw new Error('Invalid stock adjustment payload: productId and shopId are required.');
+  }
+
+  const now = new Date().toISOString();
   await db.prepare(`
     INSERT INTO inventory_movements (
       id, shop_id, shop_name, product_id, product_name,
@@ -862,16 +916,26 @@ async function recordStockAdjustment(db: any, movement: any) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO NOTHING
   `).bind(
-    movement.id || crypto.randomUUID(), movement.shopId, movement.shopName || null,
-    movement.productId, movement.productName, movement.previousQty || 0,
-    movement.changeQty || 0, movement.newQty || 0, movement.type || 'ADJUSTMENT',
-    movement.reason || '', movement.costValue || null, movement.referenceId || null,
-    movement.userId, movement.userName, movement.createdAt || new Date().toISOString()
+    movement.id || crypto.randomUUID(),
+    String(movement.shopId),
+    movement.shopName || null,
+    String(movement.productId),
+    movement.productName || '',
+    Number(movement.previousQty) || 0,
+    Number(movement.changeQty) || 0,
+    Number(movement.newQty) || 0,
+    movement.type || 'ADJUSTMENT',
+    movement.reason || '',
+    movement.costValue ?? null,
+    movement.referenceId || null,
+    movement.userId || 'system',
+    movement.userName || 'System',
+    movement.createdAt || now
   ).run();
 
   await db.prepare(`
     UPDATE products SET current_stock = ?, updated_at = ? WHERE id = ?
-  `).bind(movement.newQty, new Date().toISOString(), movement.productId).run();
+  `).bind(Number(movement.newQty) || 0, now, String(movement.productId)).run();
 }
 
 let ensuredDebtSettingsSchema = false;
