@@ -54,9 +54,17 @@ export const SellerProducts: React.FC = () => {
   const settings = dbState.settings;
   const categories = dbState.categories;
 
+  const assignedShopIds = currentUser?.assignedShopIds || [];
+  const allowedShops =
+    currentUser?.role === 'ADMIN'
+      ? dbState.shops
+      : dbState.shops.filter(s => assignedShopIds.includes(s.id));
+
   const targetShopId =
-    currentShop?.id ||
-    (selectedShopId && selectedShopId !== 'ALL' ? selectedShopId : dbState.shops[0]?.id || '');
+    (currentShop?.id && allowedShops.some(s => s.id === currentShop.id) ? currentShop.id : '') ||
+    (selectedShopId && selectedShopId !== 'ALL' && allowedShops.some(s => s.id === selectedShopId)
+      ? selectedShopId
+      : allowedShops[0]?.id || '');
   const allCategories = dbState.categories || [];
   const shopCategories = allCategories.filter(c => c.shopId === targetShopId);
 

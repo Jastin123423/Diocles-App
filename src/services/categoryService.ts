@@ -75,6 +75,13 @@ export class CategoryService {
       return { success: false, error: 'Selected shop does not exist.' };
     }
 
+    if (currentUser.role === 'SELLER' && !(currentUser.assignedShopIds || []).includes(targetShop.id)) {
+      return {
+        success: false,
+        error: 'Permission Denied: You can only create categories in your assigned shop(s).',
+      };
+    }
+
     const categories = db.getCategories();
     const duplicateInShop = categories.some(
       c => c.shopId === targetShop.id && c.name.toLowerCase() === data.name.trim().toLowerCase()
@@ -149,6 +156,16 @@ export class CategoryService {
     const current = categories[index];
     const targetShopId = data.shopId || current.shopId;
     const targetName = data.name !== undefined ? data.name.trim() : current.name;
+
+    if (currentUser.role === 'SELLER') {
+      const assigned = currentUser.assignedShopIds || [];
+      if (!assigned.includes(current.shopId) || !assigned.includes(targetShopId)) {
+        return {
+          success: false,
+          error: 'Permission Denied: You can only manage categories in your assigned shop(s).',
+        };
+      }
+    }
 
     if (!targetName) {
       return { success: false, error: 'Category name cannot be empty.' };

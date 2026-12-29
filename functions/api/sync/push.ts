@@ -1,4 +1,51 @@
 // functions/api/sync/push.ts
+import { getCallerId } from '../_helpers';
+
+interface CallerContext {
+  id: string;
+  role: string;
+  status: string;
+  permissions: Record<string, any>;
+  assignedShopIds: string[];
+}
+
+async function resolveCaller(request: Request, db: any): Promise<CallerContext | null> {
+  const userId = getCallerId(request);
+  if (!userId || !db) return null;
+  try {
+    const row = await db
+      .prepare('SELECT id, role, status, permissions, assigned_shop_ids FROM users WHERE id = ?')
+      .bind(userId)
+      .first();
+    if (!row) return null;
+    let permissions: Record<string, any> = {};
+    let assignedShopIds: string[] = [];
+    try {
+      permissions =
+        typeof row.permissions === 'string' ? JSON.parse(row.permissions || '{}') : row.permissions || {};
+    } catch {
+      permissions = {};
+    }
+    try {
+      assignedShopIds =
+        typeof row.assigned_shop_ids === 'string'
+          ? JSON.parse(row.assigned_shop_ids || '[]')
+          : row.assigned_shop_ids || [];
+    } catch {
+      assignedShopIds = [];
+    }
+    return {
+      id: row.id,
+      role: row.role,
+      status: row.status,
+      permissions,
+      assignedShopIds,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function onRequestOptions() {
   return new Response(null, {
     headers: {
@@ -34,6 +81,7 @@ export async function onRequestPost(context: any) {
       });
     }
 
+    const caller = await resolveCaller(request, env.DB);
     const results = [];
     const errors = [];
 
@@ -41,7 +89,7 @@ export async function onRequestPost(context: any) {
       console.log('[Push] Processing:', op.operation, 'ID:', op.entityId);
       
       try {
-        const result = await processOperation(env.DB, op);
+        const result = await processOperation(env.DB, op, caller);
         results.push({ id: op.id, success: true, ...result });
         console.log('[Push] Success:', op.operation);
       } catch (error: any) {
@@ -68,8 +116,133 @@ export async function onRequestPost(context: any) {
   }
 }
 
-async function processOperation(db: any, op: any) {
+async function assertSellerShopPermission(
+  db: any,
+  caller: CallerContext | null,
+  operation: string,
+  payload: any
+) {
+  if (!caller || caller.role === 'ADMIN') return;
+  if (caller.status !== 'ACTIVE') {
+    throw new Error('Account is inactive.');
+  }
+
+  const assigned = caller.assignedShopIds || [];
+  const perms = caller.permissions || {};
+
+  if (operation === 'CREATE_PRODUCT') {
+    if (!payload?.shopId || !assigned.includes(payload.shopId)) {
+      throw new Error('Permission Denied: You can only create products in your assigned shop(s).');
+    }
+    return;
+  }
+
+  if (operation === 'UPDATE_PRODUCT' || operation === 'TOGGLE_PRODUCT_STATUS') {
+    if (!perms.canEditProducts) {
+      throw new Error('Permission Denied: Edit products permission required.');
+    }
+    if (!payload?.shopId || !assigned.includes(payload.shopId)) {
+      throw new Error('Permission Denied: You can only edit products in your assigned shop(s).');
+    }
+    if (payload?.id) {
+      const existing = await db
+        .prepare('SELECT shop_id FROM products WHERE id = ?')
+        .bind(payload.id)
+        .first();
+      if (existing?.shop_id && !assigned.includes(existing.shop_id)) {
+        throw new Error('Permission Denied: Cannot modify product belonging to an unassigned shop.');
+      }
+    }
+    return;
+  }
+
+  if (operation === 'DELETE_PRODUCT') {
+    if (!perms.canDeleteProducts) {
+      throw new Error('Permission Denied: Delete products permission required.');
+    }
+    if (payload?.id) {
+      const existing = await db
+        .prepare('SELECT shop_id FROM products WHERE id = ?')
+        .bind(payload.id)
+        .first();
+      if (existing?.shop_id && !assigned.includes(existing.shop_id)) {
+        throw new Error('Permission Denied: Cannot delete product belonging to an unassigned shop.');
+      }
+    }
+    return;
+  }
+
+  if (operation === 'CREATE_CATEGORY' || operation === 'UPDATE_CATEGORY') {
+    if (!perms.canEditProducts) {
+      throw new Error('Permission Denied: Edit products permission required to manage categories.');
+    }
+    if (!payload?.shopId || !assigned.includes(payload.shopId)) {
+      throw new Error('Permission Denied: You can only manage categories in your assigned shop(s).');
+    }
+    if (operation === 'UPDATE_CATEGORY' && payload?.id) {
+      const existing = await db
+        .prepare('SELECT shop_id FROM categories WHERE id = ?')
+        .bind(payload.id)
+        .first();
+      if (existing?.shop_id && !assigned.includes(existing.shop_id)) {
+        throw new Error('Permission Denied: Cannot edit category belonging to an unassigned shop.');
+      }
+    }
+    return;
+  }
+
+  if (operation === 'STOCK_ADJUSTMENT') {
+    if (!perms.canManageInventory) {
+      throw new Error('Permission Denied: Manage inventory permission required.');
+    }
+    if (payload?.shopId && !assigned.includes(payload.shopId)) {
+      throw new Error('Permission Denied: You can only adjust inventory in your assigned shop(s).');
+    }
+  }
+}
+
+async function recordProductAuditLog(
+  db: any,
+  operation: string,
+  payload: any,
+  caller: CallerContext | null
+) {
+  try {
+    const log = payload?._auditLog;
+    const id = log?.id || crypto.randomUUID();
+    const userId = log?.userId || caller?.id || 'unknown';
+    let userName = log?.userName || '';
+    if (!userName && caller?.id) {
+      const u = await db.prepare('SELECT name FROM users WHERE id = ?').bind(caller.id).first();
+      userName = u?.name || 'User';
+    }
+    if (!userName) userName = 'User';
+
+    const action = log?.action || (operation === 'DELETE_PRODUCT' ? 'DELETE_PRODUCT' : 'UPDATE_PRODUCT');
+    const details =
+      log?.details ||
+      (action === 'DELETE_PRODUCT'
+        ? `Deleted product '${payload?.name || payload?.id || ''}'`
+        : `Updated product '${payload?.name || payload?.id || ''}'`);
+    const entityId = log?.entityId || payload?.id || '';
+    const timestamp = log?.timestamp || new Date().toISOString();
+
+    await db
+      .prepare(`
+        INSERT OR IGNORE INTO audit_logs (id, user_id, user_name, action, details, entity_type, entity_id, timestamp)
+        VALUES (?, ?, ?, ?, ?, 'PRODUCT', ?, ?)
+      `)
+      .bind(id, userId, userName, action, details, entityId, timestamp)
+      .run();
+  } catch (err: any) {
+    console.warn('[Push] Failed to record product audit log:', err?.message || err);
+  }
+}
+
+async function processOperation(db: any, op: any, caller: CallerContext | null = null) {
   const { operation, payload } = op;
+
+  await assertSellerShopPermission(db, caller, operation, payload);
 
   switch (operation) {
     case 'CREATE_SHOP':
@@ -81,12 +254,16 @@ async function processOperation(db: any, op: any) {
       await deleteShop(db, payload);
       break;
     case 'CREATE_PRODUCT':
+      await upsertProduct(db, payload);
+      break;
     case 'UPDATE_PRODUCT':
     case 'TOGGLE_PRODUCT_STATUS':
       await upsertProduct(db, payload);
+      await recordProductAuditLog(db, operation, payload, caller);
       break;
     case 'DELETE_PRODUCT':
       await deleteProduct(db, payload);
+      await recordProductAuditLog(db, operation, payload, caller);
       break;
     case 'CREATE_CATEGORY':
     case 'UPDATE_CATEGORY':

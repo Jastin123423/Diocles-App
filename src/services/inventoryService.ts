@@ -30,6 +30,16 @@ export class InventoryService {
     }
 
     const prod = products[prodIndex];
+    if (
+      currentUser.role === 'SELLER' &&
+      !(currentUser.assignedShopIds || []).includes(prod.shopId)
+    ) {
+      return {
+        success: false,
+        error: 'Permission Denied: You can only adjust inventory for your assigned shop(s).',
+      };
+    }
+
     const prevQty = prod.currentStock;
     const diff = newQuantity - prevQty;
 

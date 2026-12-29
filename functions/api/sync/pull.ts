@@ -178,6 +178,18 @@ export async function onRequestGet(context: any) {
     ).bind('global').first();
     state.settings = settingsResult;
 
+    // ═══════════════════════════════════════════════════════
+    // PRODUCT AUDIT LOGS (edited / deleted product history)
+    // ═══════════════════════════════════════════════════════
+    try {
+      const auditLogsResult = await env.DB.prepare(
+        `SELECT * FROM audit_logs WHERE entity_type = 'PRODUCT' ORDER BY timestamp DESC LIMIT 500`
+      ).all();
+      state.auditLogs = auditLogsResult.results || [];
+    } catch {
+      state.auditLogs = [];
+    }
+
     return new Response(JSON.stringify({ success: true, data: state }), {
       headers: {
         'Content-Type': 'application/json',

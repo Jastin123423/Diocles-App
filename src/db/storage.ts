@@ -362,6 +362,14 @@ class LocalDatabase {
     this.notify();
   }
 
+  public saveAuditLogs(logs: AuditLog[]): void {
+    if (!this.memoryCache) this.init();
+    const trimmed = logs.slice(0, 500);
+    this.memoryCache!.auditLogs = trimmed;
+    this.saveTable('audit_logs', trimmed);
+    this.notify();
+  }
+
   // --- Import History ---
   public getImportHistory(): ImportHistoryItem[] {
     return this.getState().importHistory || [];

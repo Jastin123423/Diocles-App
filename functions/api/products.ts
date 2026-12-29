@@ -1,3 +1,5 @@
+import { getCallerId } from './_helpers';
+
 export async function onRequestOptions() {
   return new Response(null, {
     headers: {
@@ -35,6 +37,85 @@ export async function onRequestPost(context: any) {
   const product = await request.json();
   const id = product.id || crypto.randomUUID();
   const now = new Date().toISOString();
+
+  // Enforce seller permission & assigned-shop boundary if caller is a SELLER
+  const callerId = getCallerId(request);
+  if (callerId && env.DB) {
+    const user = await env.DB.prepare(
+      'SELECT id, role, status, permissions, assigned_shop_ids FROM users WHERE id = ?'
+    )
+      .bind(callerId)
+      .first();
+
+    if (user && user.role === 'SELLER') {
+      if (user.status !== 'ACTIVE') {
+        return new Response(JSON.stringify({ success: false, error: 'Account is inactive.' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+        });
+      }
+
+      let perms: Record<string, any> = {};
+      let assignedShopIds: string[] = [];
+      try {
+        perms = typeof user.permissions === 'string' ? JSON.parse(user.permissions || '{}') : user.permissions || {};
+      } catch {
+        perms = {};
+      }
+      try {
+        assignedShopIds =
+          typeof user.assigned_shop_ids === 'string'
+            ? JSON.parse(user.assigned_shop_ids || '[]')
+            : user.assigned_shop_ids || [];
+      } catch {
+        assignedShopIds = [];
+      }
+
+      if (!product.shopId || !assignedShopIds.includes(product.shopId)) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            error: 'Permission Denied: You can only manage products in your assigned shop(s).',
+          }),
+          {
+            status: 403,
+            headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+          }
+        );
+      }
+
+      const existing = await env.DB.prepare('SELECT id, shop_id FROM products WHERE id = ?')
+        .bind(id)
+        .first();
+
+      if (existing) {
+        if (!perms.canEditProducts) {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              error: 'Permission Denied: Edit products permission required.',
+            }),
+            {
+              status: 403,
+              headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+            }
+          );
+        }
+        if (existing.shop_id && !assignedShopIds.includes(existing.shop_id)) {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              error: 'Permission Denied: Cannot modify product in an unassigned shop.',
+            }),
+            {
+              status: 403,
+              headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+            }
+          );
+        }
+      }
+    }
+  }
 
   await env.DB.prepare(`
     INSERT INTO products (

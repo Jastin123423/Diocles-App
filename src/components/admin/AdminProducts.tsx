@@ -16,6 +16,8 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
+  ClipboardList,
+  User as UserIcon,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ProductService } from '../../services/productService';
@@ -30,13 +32,20 @@ const PAGE_SIZE = 5;
 
 export const AdminProducts: React.FC = () => {
   const { currentUser, dbState, addToast, selectedShopId } = useApp();
-  const [activeSubTab, setActiveSubTab] = useState<'products' | 'categories'>('products');
+  const [activeSubTab, setActiveSubTab] = useState<'products' | 'categories' | 'list'>('products');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [shopFilter, setShopFilter] = useState('ALL');
   const [categoryShopFilter, setCategoryShopFilter] = useState('ALL');
   const [refreshKey, setRefreshKey] = useState(0);
+
+  // Admin "List" tab (Edited & Deleted Product History) filters & pagination
+  const [listSearch, setListSearch] = useState('');
+  const [listActionFilter, setListActionFilter] = useState<'ALL' | 'EDITED' | 'DELETED'>('ALL');
+  const [listSellerFilter, setListSellerFilter] = useState('ALL');
+  const [listShopFilter, setListShopFilter] = useState('ALL');
+  const [listVisibleCount, setListVisibleCount] = useState(10);
 
   // Collapse state for shop groups (default: all expanded)
   const [collapsedShops, setCollapsedShops] = useState<Set<string>>(new Set());
@@ -85,17 +94,37 @@ export const AdminProducts: React.FC = () => {
   )
     return null;
 
+  const isAdmin = currentUser.role === 'ADMIN';
+  const assignedShopIds = currentUser.assignedShopIds || [];
+  const canEditProducts = isAdmin || !!currentUser.permissions?.canEditProducts;
+  const canDeleteProducts = isAdmin || !!currentUser.permissions?.canDeleteProducts;
+
   const settings = dbState.settings;
-  const categories = dbState.categories || [];
-  const shops = dbState.shops || [];
+  const rawShops = dbState.shops || [];
+  const shops = isAdmin
+    ? rawShops
+    : rawShops.filter(s => assignedShopIds.includes(s.id));
+
+  const rawCategories = dbState.categories || [];
+  const categories = isAdmin
+    ? rawCategories
+    : rawCategories.filter(c => assignedShopIds.includes(c.shopId));
+
+  const effectiveShopFilter =
+    shopFilter !== 'ALL' && !shops.some(s => s.id === shopFilter) ? 'ALL' : shopFilter;
 
   const availableFilterCategories =
-    shopFilter === 'ALL' ? categories : categories.filter(c => c.shopId === shopFilter);
+    effectiveShopFilter === 'ALL'
+      ? categories
+      : categories.filter(c => c.shopId === effectiveShopFilter);
 
-  const allProducts = dbState.products || [];
+  const rawProducts = dbState.products || [];
+  const allProducts = isAdmin
+    ? rawProducts
+    : rawProducts.filter(p => assignedShopIds.includes(p.shopId));
 
   const products = allProducts.filter(p => {
-    if (shopFilter !== 'ALL' && p.shopId !== shopFilter) return false;
+    if (effectiveShopFilter !== 'ALL' && p.shopId !== effectiveShopFilter) return false;
     if (categoryFilter !== 'ALL' && p.categoryId !== categoryFilter) return false;
     if (statusFilter !== 'ALL' && p.status !== statusFilter) return false;
     if (searchQuery.trim()) {
@@ -119,7 +148,123 @@ export const AdminProducts: React.FC = () => {
     }))
     .filter(group => group.products.length > 0);
 
-  const productsWithNoShop = products.filter(p => !shops.some(s => s.id === p.shopId));
+  const productsWithNoShop = isAdmin
+    ? products.filter(p => !shops.some(s => s.id === p.shopId))
+    : [];
+
+  // ==============================
+  // ADMIN LIST: EDITED & DELETED PRODUCTS AUDIT LOG
+  // ==============================
+  const allUsers = dbState.users || [];
+  const productChangeLogs = isAdmin
+    ? (dbState.auditLogs || [])
+        .filter(
+          log =>
+            log.entityType === 'PRODUCT' &&
+            (log.action === 'UPDATE_PRODUCT' ||
+              log.action === 'DELETE_PRODUCT' ||
+              log.action === 'TOGGLE_PRODUCT_STATUS')
+        )
+        .map(log => {
+          const isDeleted = log.action === 'DELETE_PRODUCT';
+          const liveProduct = log.entityId
+            ? rawProducts.find(p => p.id === log.entityId)
+            : undefined;
+          const actorUser = allUsers.find(u => u.id === log.userId);
+          const sellerName =
+            actorUser?.name || log.userName || log.performedByName || 'Unknown User';
+          const sellerRole = actorUser?.role || 'USER';
+
+          // Extract product name & SKU from live product or details string
+          let productName = liveProduct?.name || '';
+          let productSku = liveProduct?.sku || '';
+          if (!productName) {
+            const quotedMatch = log.details.match(/(?:Updated|Deleted)\s+product\s+'([^']+)'/i);
+            const legacyDelMatch = log.details.match(/Deleted\s+product:\s*([^(]+?)(?:\s*\(([^)]+)\))?$/i);
+            if (quotedMatch) {
+              productName = quotedMatch[1].trim();
+            } else if (legacyDelMatch) {
+              productName = legacyDelMatch[1].trim();
+              if (!productSku && legacyDelMatch[2]) productSku = legacyDelMatch[2].trim();
+            } else {
+              productName = log.entityId || 'Product';
+            }
+          }
+          if (!productSku) {
+            const skuMatch = log.details.match(/'[^']+'\s*\(([^)]+)\)/);
+            if (skuMatch) productSku = skuMatch[1].trim();
+          }
+
+          // Resolve shop from log.shopId, live product, or bracketed [Shop Name] in details
+          const resolvedShopId = log.shopId || liveProduct?.shopId || '';
+          const shopObj = resolvedShopId ? rawShops.find(s => s.id === resolvedShopId) : undefined;
+          let shopName = shopObj?.name || '';
+          if (!shopName) {
+            const bracketMatch = log.details.match(/\[([^\]]+)\]/);
+            if (bracketMatch) shopName = bracketMatch[1].trim();
+          }
+
+          // Extract concise change summary after "—" if available
+          const dashParts = log.details.split('—');
+          const summaryText =
+            dashParts.length > 1 ? dashParts.slice(1).join('—').trim() : log.details;
+
+          return {
+            id: log.id,
+            actionType: isDeleted ? ('DELETED' as const) : ('EDITED' as const),
+            productId: log.entityId || '',
+            productName,
+            productSku,
+            shopId: resolvedShopId || (shopObj?.id ?? ''),
+            shopName: shopName || '—',
+            sellerId: log.userId,
+            sellerName,
+            sellerRole,
+            summaryText,
+            rawDetails: log.details,
+            timestamp: log.timestamp || log.createdAt || '',
+          };
+        })
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+    : [];
+
+  const listSellers = Array.from(
+    new Map(productChangeLogs.map(item => [item.sellerId || item.sellerName, item.sellerName])).entries()
+  );
+
+  const filteredProductChangeLogs = productChangeLogs.filter(item => {
+    if (listActionFilter !== 'ALL' && item.actionType !== listActionFilter) return false;
+    if (
+      listSellerFilter !== 'ALL' &&
+      item.sellerId !== listSellerFilter &&
+      item.sellerName !== listSellerFilter
+    ) {
+      return false;
+    }
+    if (listShopFilter !== 'ALL') {
+      const selectedShopObj = rawShops.find(s => s.id === listShopFilter);
+      const matchesId = item.shopId === listShopFilter;
+      const matchesName = selectedShopObj && item.shopName === selectedShopObj.name;
+      if (!matchesId && !matchesName) return false;
+    }
+    if (listSearch.trim()) {
+      const q = listSearch.toLowerCase().trim();
+      return (
+        item.productName.toLowerCase().includes(q) ||
+        item.productSku.toLowerCase().includes(q) ||
+        item.sellerName.toLowerCase().includes(q) ||
+        item.shopName.toLowerCase().includes(q) ||
+        item.summaryText.toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const editedCount = productChangeLogs.filter(l => l.actionType === 'EDITED').length;
+  const deletedCount = productChangeLogs.filter(l => l.actionType === 'DELETED').length;
+  const visibleChangeLogs = filteredProductChangeLogs.slice(0, listVisibleCount);
+  const hasMoreChangeLogs = filteredProductChangeLogs.length > listVisibleCount;
+  const remainingChangeLogs = filteredProductChangeLogs.length - listVisibleCount;
 
   const toggleShopCollapse = (shopId: string) => {
     setCollapsedShops(prev => {
@@ -162,8 +307,11 @@ export const AdminProducts: React.FC = () => {
 
   const openAddModal = () => {
     setEditingProduct(null);
-    const initialShopId =
-      selectedShopId && selectedShopId !== 'ALL' ? selectedShopId : shops[0]?.id || '';
+    const validSelectedShop =
+      selectedShopId && selectedShopId !== 'ALL' && shops.some(s => s.id === selectedShopId)
+        ? selectedShopId
+        : shops[0]?.id || '';
+    const initialShopId = validSelectedShop;
     setProductShopId(initialShopId);
     setName('');
     setSku('');
@@ -186,6 +334,14 @@ export const AdminProducts: React.FC = () => {
   };
 
   const openEditModal = (p: Product) => {
+    if (!canEditProducts || (!isAdmin && !assignedShopIds.includes(p.shopId))) {
+      addToast({
+        type: 'error',
+        title: 'Permission Denied',
+        description: 'You can only edit products in your assigned shop(s).',
+      });
+      return;
+    }
     setEditingProduct(p);
     const pShopId = p.shopId || shops[0]?.id || '';
     setProductShopId(pShopId);
@@ -308,6 +464,12 @@ export const AdminProducts: React.FC = () => {
         title: `Product ${newStatus === 'ACTIVE' ? 'Activated' : 'Deactivated'}`,
         description: `'${p.name}' is now ${newStatus}. Preserved in history.`,
       });
+    } else if (res.error) {
+      addToast({
+        type: 'error',
+        title: 'Action Denied',
+        description: res.error,
+      });
     }
   };
 
@@ -335,10 +497,14 @@ export const AdminProducts: React.FC = () => {
 
   // Category Actions
   const openAddCategoryModal = (targetShopId?: string) => {
+    if (!canEditProducts) return;
     setEditingCategory(null);
+    const validSelectedShop =
+      selectedShopId && selectedShopId !== 'ALL' && shops.some(s => s.id === selectedShopId)
+        ? selectedShopId
+        : shops[0]?.id || '';
     const defaultShop =
-      targetShopId ||
-      (selectedShopId && selectedShopId !== 'ALL' ? selectedShopId : shops[0]?.id || '');
+      targetShopId && shops.some(s => s.id === targetShopId) ? targetShopId : validSelectedShop;
     setCatShopIdInput(defaultShop);
     setCatNameInput('');
     setCatColorInput('#3b82f6');
@@ -347,6 +513,14 @@ export const AdminProducts: React.FC = () => {
   };
 
   const openEditCategoryModal = (cat: Category) => {
+    if (!canEditProducts || (!isAdmin && !assignedShopIds.includes(cat.shopId))) {
+      addToast({
+        type: 'error',
+        title: 'Permission Denied',
+        description: 'You can only edit categories in your assigned shop(s).',
+      });
+      return;
+    }
     setEditingCategory(cat);
     setCatShopIdInput(cat.shopId || shops[0]?.id || '');
     setCatNameInput(cat.name);
@@ -547,7 +721,9 @@ export const AdminProducts: React.FC = () => {
             Products & Category Management
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Configure catalog pricing, active/deactivated items, and product classification categories
+            {isAdmin
+              ? 'Configure catalog pricing, active/deactivated items, and product classification categories'
+              : `Assigned shop access only (${shops.map(s => s.name).join(', ') || 'No shop assigned'})`}
           </p>
         </div>
 
@@ -578,26 +754,44 @@ export const AdminProducts: React.FC = () => {
                 {categories.length}
               </span>
             </button>
+            {isAdmin && (
+              <button
+                onClick={() => setActiveSubTab('list')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition ${
+                  activeSubTab === 'list'
+                    ? 'bg-blue-600 text-white shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <ClipboardList className="w-3.5 h-3.5" />
+                <span>List</span>
+                <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[10px] font-mono">
+                  {productChangeLogs.length}
+                </span>
+              </button>
+            )}
           </div>
 
           {activeSubTab === 'products' ? (
             <button
               id="admin-add-product-btn"
               onClick={openAddModal}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-lg transition"
+              disabled={shops.length === 0}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs shadow-lg transition disabled:opacity-50"
             >
               <Plus className="w-4 h-4" />
               <span>New Product</span>
             </button>
-          ) : (
+          ) : activeSubTab === 'categories' && canEditProducts ? (
             <button
-              onClick={openAddCategoryModal}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs shadow-lg transition"
+              onClick={() => openAddCategoryModal()}
+              disabled={shops.length === 0}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs shadow-lg transition disabled:opacity-50"
             >
               <Plus className="w-4 h-4" />
               <span>New Category</span>
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -617,18 +811,22 @@ export const AdminProducts: React.FC = () => {
                 />
               </div>
 
-              <select
-                value={shopFilter}
-                onChange={e => setShopFilter(e.target.value)}
-                className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
-              >
-                <option value="ALL">All Shops</option>
-                {shops.map(s => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.code || 'UNIT'})
+              {(isAdmin || shops.length > 1) && (
+                <select
+                  value={effectiveShopFilter}
+                  onChange={e => setShopFilter(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                >
+                  <option value="ALL">
+                    {isAdmin ? 'All Shops' : 'All My Assigned Shops'}
                   </option>
-                ))}
-              </select>
+                  {shops.map(s => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.code || 'UNIT'})
+                    </option>
+                  ))}
+                </select>
+              )}
 
               <select
                 value={categoryFilter}
@@ -1118,6 +1316,283 @@ export const AdminProducts: React.FC = () => {
               })
             )}
           </div>
+        </div>
+      )}
+
+      {/* Admin List Tab: All Edited & Deleted Products */}
+      {activeSubTab === 'list' && isAdmin && (
+        <div className="space-y-5">
+          {/* Summary Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] text-slate-400">Total Logged Changes</div>
+                <div className="text-xl font-bold text-white font-mono mt-0.5 tabular-nums">
+                  {productChangeLogs.length}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-800 text-slate-300">
+                <ClipboardList className="w-5 h-5" />
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] text-slate-400">Edited Products</div>
+                <div className="text-xl font-bold text-blue-400 font-mono mt-0.5 tabular-nums">
+                  {editedCount}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-blue-500/10 border border-blue-500/20 text-blue-400">
+                <Edit className="w-5 h-5" />
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex items-center justify-between">
+              <div>
+                <div className="text-[11px] text-slate-400">Deleted Products</div>
+                <div className="text-xl font-bold text-rose-400 font-mono mt-0.5 tabular-nums">
+                  {deletedCount}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-400">
+                <Trash2 className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          {/* Filter Bar */}
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-3 flex-1 min-w-[260px] flex-wrap">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={listSearch}
+                  onChange={e => {
+                    setListSearch(e.target.value);
+                    setListVisibleCount(10);
+                  }}
+                  placeholder="Search product name, SKU, changes, or seller name..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+              </div>
+
+              <select
+                value={listActionFilter}
+                onChange={e => {
+                  setListActionFilter(e.target.value as 'ALL' | 'EDITED' | 'DELETED');
+                  setListVisibleCount(10);
+                }}
+                className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+              >
+                <option value="ALL">All Actions</option>
+                <option value="EDITED">Edited Only</option>
+                <option value="DELETED">Deleted Only</option>
+              </select>
+
+              <select
+                value={listSellerFilter}
+                onChange={e => {
+                  setListSellerFilter(e.target.value);
+                  setListVisibleCount(10);
+                }}
+                className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+              >
+                <option value="ALL">All Sellers / Users</option>
+                {listSellers.map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={listShopFilter}
+                onChange={e => {
+                  setListShopFilter(e.target.value);
+                  setListVisibleCount(10);
+                }}
+                className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+              >
+                <option value="ALL">All Shops</option>
+                {rawShops.map(s => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.code || 'UNIT'})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="text-slate-400 font-medium">
+              Showing{' '}
+              <span className="text-white font-bold">
+                {Math.min(listVisibleCount, filteredProductChangeLogs.length)}
+              </span>{' '}
+              of <span className="text-white font-bold">{filteredProductChangeLogs.length}</span>
+            </div>
+          </div>
+
+          {/* Records Table / Cards */}
+          {filteredProductChangeLogs.length === 0 ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl py-16 text-center text-slate-500">
+              <ClipboardList className="w-10 h-10 mx-auto mb-2 opacity-40" />
+              <p className="text-sm text-slate-300 font-medium">
+                No edited or deleted products recorded yet.
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                Whenever a seller or admin edits or deletes a product, it will appear here with their name.
+              </p>
+            </div>
+          ) : (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-lg">
+              {/* Desktop Table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
+                      <th className="py-3 px-4 font-semibold">Action</th>
+                      <th className="py-3 px-4 font-semibold">Product</th>
+                      <th className="py-3 px-4 font-semibold">Shop</th>
+                      <th className="py-3 px-4 font-semibold">Seller / User</th>
+                      <th className="py-3 px-4 font-semibold">Changes / Details</th>
+                      <th className="py-3 px-4 font-semibold text-right">Date &amp; Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {visibleChangeLogs.map(item => (
+                      <tr key={item.id} className="hover:bg-slate-850/60 transition">
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          {item.actionType === 'DELETED' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/25 text-[10px] font-bold">
+                              <Trash2 className="w-3 h-3" />
+                              Deleted
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/25 text-[10px] font-bold">
+                              <Edit className="w-3 h-3" />
+                              Edited
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-white">{item.productName}</div>
+                          {item.productSku && (
+                            <div className="text-[10px] font-mono text-slate-400">
+                              {item.productSku}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-300 whitespace-nowrap">
+                          {item.shopName}
+                        </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            <div className="w-6 h-6 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 shrink-0">
+                              <UserIcon className="w-3.5 h-3.5" />
+                            </div>
+                            <div>
+                              <div className="font-semibold text-white">{item.sellerName}</div>
+                              <div className="text-[10px] text-slate-400">
+                                {item.sellerRole === 'ADMIN' ? 'Admin' : 'Seller'}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-slate-300 max-w-md">
+                          <div className="break-words text-[11px] leading-relaxed">
+                            {item.summaryText}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono text-[11px] text-slate-400 whitespace-nowrap tabular-nums">
+                          {item.timestamp ? formatDateTime(item.timestamp) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Mobile Cards */}
+              <div className="md:hidden divide-y divide-slate-800/60">
+                {visibleChangeLogs.map(item => (
+                  <div key={item.id} className="p-4 space-y-2 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-white">{item.productName}</div>
+                        {item.productSku && (
+                          <div className="text-[10px] font-mono text-slate-400">
+                            {item.productSku}
+                          </div>
+                        )}
+                      </div>
+                      {item.actionType === 'DELETED' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/25 text-[10px] font-bold shrink-0">
+                          <Trash2 className="w-3 h-3" />
+                          Deleted
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/25 text-[10px] font-bold shrink-0">
+                          <Edit className="w-3 h-3" />
+                          Edited
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-300 leading-relaxed">
+                      {item.summaryText}
+                    </div>
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-800/70 text-[11px]">
+                      <span className="text-slate-200 font-semibold">
+                        By: {item.sellerName} ({item.sellerRole === 'ADMIN' ? 'Admin' : 'Seller'})
+                      </span>
+                      <span className="text-slate-400">{item.shopName}</span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {item.timestamp ? formatDateTime(item.timestamp) : '—'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Pagination Footer */}
+              {filteredProductChangeLogs.length > 10 && (
+                <div className="px-5 py-3 border-t border-slate-800/60 bg-slate-950/30 flex items-center justify-between gap-3">
+                  <div className="text-[11px] text-slate-500">
+                    Showing{' '}
+                    <span className="text-slate-300 font-semibold">
+                      {Math.min(listVisibleCount, filteredProductChangeLogs.length)}
+                    </span>{' '}
+                    of{' '}
+                    <span className="text-slate-300 font-semibold">
+                      {filteredProductChangeLogs.length}
+                    </span>{' '}
+                    records
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {listVisibleCount > 10 && (
+                      <button
+                        type="button"
+                        onClick={() => setListVisibleCount(10)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
+                      >
+                        Show Less
+                      </button>
+                    )}
+                    {hasMoreChangeLogs && (
+                      <button
+                        type="button"
+                        onClick={() => setListVisibleCount(prev => prev + 10)}
+                        className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow transition"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                        <span>
+                          See More ({Math.min(10, remainingChangeLogs)} of {remainingChangeLogs})
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

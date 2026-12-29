@@ -806,6 +806,35 @@ export class SyncService {
 
         db.saveSettings(mergedSettings);
       }
+
+      // Apply product audit logs (so Admin sees all product edits/deletes made by any seller)
+      if (cloudData.auditLogs && Array.isArray(cloudData.auditLogs) && cloudData.auditLogs.length > 0) {
+        const existingLogs = db.getAuditLogs();
+        const byId = new Map<string, any>();
+        existingLogs.forEach(l => byId.set(l.id, l));
+
+        cloudData.auditLogs.forEach((row: any) => {
+          if (!row?.id) return;
+          const mapped = {
+            id: row.id,
+            userId: row.user_id || row.userId || 'unknown',
+            userName: row.user_name || row.userName || 'Unknown',
+            action: row.action,
+            details: row.details || '',
+            entityType: row.entity_type || row.entityType || 'PRODUCT',
+            entityId: row.entity_id || row.entityId,
+            shopId: row.shop_id || row.shopId,
+            timestamp: row.timestamp || row.created_at || new Date().toISOString(),
+          };
+          const prev = byId.get(mapped.id);
+          byId.set(mapped.id, prev ? { ...prev, ...mapped, shopId: prev.shopId || mapped.shopId } : mapped);
+        });
+
+        const mergedLogs = Array.from(byId.values()).sort(
+          (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        );
+        db.saveAuditLogs(mergedLogs);
+      }
     });
   }
 }

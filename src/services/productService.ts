@@ -24,6 +24,16 @@ function base64ToBlob(dataUrl: string, mimeType: string): Promise<Blob> {
 }
 
 export class ProductService {
+  /**
+   * Returns true if user is Admin, or Seller assigned to the specified shopId.
+   */
+  private static canAccessShop(currentUser: User, shopId?: string): boolean {
+    if (currentUser.role === 'ADMIN') return true;
+    if (!shopId) return false;
+    const assigned = currentUser.assignedShopIds || [];
+    return assigned.includes(shopId);
+  }
+
   public static getProducts(options?: {
     shopId?: string;
     categoryId?: string;
@@ -148,12 +158,9 @@ export class ProductService {
     },
     currentUser: User
   ): Promise<{ success: boolean; product?: Product; error?: string }> {
-    // Sellers can create products for their assigned shops
-    if (currentUser.role === 'SELLER') {
-      const assigned = currentUser.assignedShopIds || [];
-      if (assigned.length > 0 && !assigned.includes(data.shopId)) {
-        return { success: false, error: 'Permission Denied: You are not assigned to this shop.' };
-      }
+    // Sellers can only create products for their assigned shops
+    if (currentUser.role === 'SELLER' && !this.canAccessShop(currentUser, data.shopId)) {
+      return { success: false, error: 'Permission Denied: You can only add products to your assigned shop(s).' };
     }
 
     if (!data.name?.trim()) {
@@ -296,6 +303,22 @@ export class ProductService {
     const current = products[index];
     const targetShopId = updates.shopId || current.shopId;
 
+    // Sellers with canEditProducts are strictly limited to their assigned shops
+    if (currentUser.role === 'SELLER') {
+      if (!this.canAccessShop(currentUser, current.shopId)) {
+        return {
+          success: false,
+          error: 'Permission Denied: You can only edit products in your assigned shop(s).',
+        };
+      }
+      if (!this.canAccessShop(currentUser, targetShopId)) {
+        return {
+          success: false,
+          error: 'Permission Denied: You cannot move a product to a shop you are not assigned to.',
+        };
+      }
+    }
+
     // If SKU changed, check uniqueness within shop
     if (updates.sku && updates.sku !== current.sku) {
       const dup = products.find(
@@ -330,28 +353,54 @@ export class ProductService {
     products[index] = updatedProduct;
     db.saveProducts(products);
 
-    // Sync queue
+    const shop = db.getShops().find(s => s.id === updatedProduct.shopId);
+    const shopLabel = shop ? shop.name : updatedProduct.shopId;
+    const changes: string[] = [];
+    if (updates.name !== undefined && updates.name.trim() !== current.name) {
+      changes.push(`Name: ${current.name} -> ${updatedProduct.name}`);
+    }
+    if (updates.sellingPrice !== undefined && Number(updates.sellingPrice) !== current.sellingPrice) {
+      changes.push(`Selling: ${current.sellingPrice} -> ${updatedProduct.sellingPrice}`);
+    }
+    if (updates.purchasePrice !== undefined && Number(updates.purchasePrice) !== current.purchasePrice) {
+      changes.push(`Buying: ${current.purchasePrice} -> ${updatedProduct.purchasePrice}`);
+    }
+    if (updates.currentStock !== undefined && Number(updates.currentStock) !== current.currentStock) {
+      changes.push(`Stock: ${current.currentStock} -> ${updatedProduct.currentStock}`);
+    }
+    if (updates.status !== undefined && updates.status !== current.status) {
+      changes.push(`Status: ${current.status} -> ${updatedProduct.status}`);
+    }
+    if (updates.sku !== undefined && updates.sku !== current.sku) {
+      changes.push(`SKU: ${current.sku} -> ${updatedProduct.sku}`);
+    }
+    const changeSummary = changes.length > 0 ? changes.join(', ') : `Selling: ${updatedProduct.sellingPrice}`;
+    const auditTimestamp = new Date().toISOString();
+    const auditLogEntry = {
+      id: generateUUID(),
+      userId: currentUser.id,
+      userName: currentUser.name,
+      action: 'UPDATE_PRODUCT',
+      details: `Updated product '${updatedProduct.name}' (${updatedProduct.sku}) [${shopLabel}] — ${changeSummary}`,
+      entityType: 'PRODUCT' as const,
+      entityId: id,
+      shopId: updatedProduct.shopId,
+      timestamp: auditTimestamp,
+    };
+
+    // Sync queue (attach _auditLog so D1 persists the edit record for Admin List view)
     db.enqueueSync({
       id: generateUUID(),
       operation: 'UPDATE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: id,
-      payload: updatedProduct,
+      payload: { ...updatedProduct, _auditLog: auditLogEntry },
       status: 'PENDING',
-      createdAt: new Date().toISOString(),
+      createdAt: auditTimestamp,
     });
 
     // Audit log
-    db.addAuditLog({
-      id: generateUUID(),
-      userId: currentUser.id,
-      userName: currentUser.name,
-      action: 'UPDATE_PRODUCT',
-      details: `Updated product '${updatedProduct.name}' (Price: $${updatedProduct.sellingPrice})`,
-      entityType: 'PRODUCT',
-      entityId: id,
-      timestamp: new Date().toISOString(),
-    });
+    db.addAuditLog(auditLogEntry);
 
     return { success: true, product: updatedProduct };
   }
@@ -393,32 +442,46 @@ export class ProductService {
       return { success: false, error: 'Product not found.' };
     }
 
+    // Sellers with canDeleteProducts are strictly limited to their assigned shops
+    if (currentUser.role === 'SELLER' && !this.canAccessShop(currentUser, product.shopId)) {
+      return {
+        success: false,
+        error: 'Permission Denied: You can only delete products in your assigned shop(s).',
+      };
+    }
+
     // Remove product
     const updatedProducts = products.filter(p => p.id !== productId);
     db.saveProducts(updatedProducts);
 
-    // Sync to cloud
+    const shop = db.getShops().find(s => s.id === product.shopId);
+    const shopLabel = shop ? shop.name : product.shopId;
+    const auditTimestamp = new Date().toISOString();
+    const auditLogEntry = {
+      id: generateUUID(),
+      userId: currentUser.id,
+      userName: currentUser.name,
+      action: 'DELETE_PRODUCT',
+      details: `Deleted product '${product.name}' (${product.sku}) [${shopLabel}] — Price: ${product.sellingPrice}, Stock: ${product.currentStock}`,
+      entityType: 'PRODUCT' as const,
+      entityId: productId,
+      shopId: product.shopId,
+      timestamp: auditTimestamp,
+    };
+
+    // Sync to cloud (attach _auditLog so D1 persists the delete record for Admin List view)
     db.enqueueSync({
       id: generateUUID(),
       operation: 'DELETE_PRODUCT',
       entityType: 'PRODUCT',
       entityId: productId,
-      payload: { id: productId },
+      payload: { id: productId, name: product.name, sku: product.sku, shopId: product.shopId, _auditLog: auditLogEntry },
       status: 'PENDING',
-      createdAt: new Date().toISOString(),
+      createdAt: auditTimestamp,
     });
 
     // Audit log
-    db.addAuditLog({
-      id: generateUUID(),
-      userId: currentUser.id,
-      userName: currentUser.name,
-      action: 'DELETE_PRODUCT',
-      details: `Deleted product: ${product.name} (${product.sku})`,
-      entityType: 'PRODUCT',
-      entityId: productId,
-      timestamp: new Date().toISOString(),
-    });
+    db.addAuditLog(auditLogEntry);
 
     return { success: true };
   }

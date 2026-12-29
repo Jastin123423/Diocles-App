@@ -63,9 +63,15 @@ export const AdminInventory: React.FC = () => {
   const [reasonInput, setReasonInput] = useState('');
   const [modalError, setModalError] = useState('');
 
+  const isAdmin = currentUser?.role === 'ADMIN';
+  const assignedShopIds = currentUser?.assignedShopIds || [];
   const settings = dbState.settings;
-  const shops = dbState.shops || [];
-  const allProducts = dbState.products || [];
+  const shops = isAdmin
+    ? dbState.shops || []
+    : (dbState.shops || []).filter(s => assignedShopIds.includes(s.id));
+  const allProducts = isAdmin
+    ? dbState.products || []
+    : (dbState.products || []).filter(p => assignedShopIds.includes(p.shopId));
 
   // Auto-pull live data once if inventory is opened while local products are still empty
   useEffect(() => {

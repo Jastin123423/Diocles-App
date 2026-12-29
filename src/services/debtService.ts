@@ -112,7 +112,12 @@ export class DebtService {
     const existing = rawDebts.find(d => d.id === debtId);
     if (!existing) return false;
 
-    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+    if (
+      currentUser &&
+      currentUser.role === 'SELLER' &&
+      !currentUser.permissions?.canManageDebts &&
+      existing.createdByUserId !== currentUser.id
+    ) {
       return false;
     }
 
@@ -151,7 +156,12 @@ export class DebtService {
     const existing = rawDebts.find(d => d.id === debtId);
     if (!existing) return false;
 
-    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+    if (
+      currentUser &&
+      currentUser.role === 'SELLER' &&
+      !currentUser.permissions?.canManageDebts &&
+      existing.createdByUserId !== currentUser.id
+    ) {
       return false;
     }
 
@@ -195,7 +205,12 @@ export class DebtService {
     const existing = rawDebts.find(d => d.id === debtId);
     if (!existing) return false;
 
-    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+    if (
+      currentUser &&
+      currentUser.role === 'SELLER' &&
+      !currentUser.permissions?.canManageDebts &&
+      existing.createdByUserId !== currentUser.id
+    ) {
       return false;
     }
 
@@ -235,8 +250,8 @@ export class DebtService {
   public static getAllDebts(currentUser?: User): DebtRecord[] {
     let rawDebts = db.getDebts();
     
-    // Filter: Admin sees all, Sellers see only their own
-    if (currentUser && currentUser.role === 'SELLER') {
+    // Filter: Admin or Seller with canManageDebts sees all; other Sellers see only their own
+    if (currentUser && currentUser.role === 'SELLER' && !currentUser.permissions?.canManageDebts) {
       rawDebts = rawDebts.filter(d => d.createdByUserId === currentUser.id);
     }
     
@@ -417,8 +432,12 @@ export class DebtService {
       return { success: false, error: 'Rekodi ya deni haijapatikana / Debt not found' };
     }
 
-    // Ownership check: Seller can only pay their own debts
-    if (user.role === 'SELLER' && existing.createdByUserId !== user.id) {
+    // Ownership check: Seller without canManageDebts can only pay their own debts
+    if (
+      user.role === 'SELLER' &&
+      !user.permissions?.canManageDebts &&
+      existing.createdByUserId !== user.id
+    ) {
       return { success: false, error: 'Unaweza kusimamia madeni yako tu / You can only manage your own debts.' };
     }
 
@@ -507,7 +526,11 @@ export class DebtService {
     if (!existing) return false;
 
     // Ownership check
-    if (user.role === 'SELLER' && existing.createdByUserId !== user.id) {
+    if (
+      user.role === 'SELLER' &&
+      !user.permissions?.canManageDebts &&
+      existing.createdByUserId !== user.id
+    ) {
       return false;
     }
 
@@ -532,7 +555,12 @@ export class DebtService {
     if (!existing) return false;
 
     // Ownership check
-    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+    if (
+      currentUser &&
+      currentUser.role === 'SELLER' &&
+      !currentUser.permissions?.canManageDebts &&
+      existing.createdByUserId !== currentUser.id
+    ) {
       return false;
     }
 
@@ -571,7 +599,12 @@ export class DebtService {
     if (!existing) return false;
 
     // Ownership check
-    if (currentUser && currentUser.role === 'SELLER' && existing.createdByUserId !== currentUser.id) {
+    if (
+      currentUser &&
+      currentUser.role === 'SELLER' &&
+      !currentUser.permissions?.canManageDebts &&
+      existing.createdByUserId !== currentUser.id
+    ) {
       return false;
     }
 
